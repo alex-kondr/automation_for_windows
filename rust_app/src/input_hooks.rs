@@ -5,24 +5,23 @@
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -339,13 +338,24 @@ pub enum LowLevelInputEvent {
 
 static HOOK_EVENT_SENDER: Lazy<Mutex<Option<Sender<LowLevelInputEvent>>>> =
     Lazy::new(|| Mutex::new(None));
-static HELD_MODIFIERS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+static HOOK_EGUI_CTX: Lazy<Mutex<Option<eframe::egui::Context>>> =
+    Lazy::new(|| Mutex::new(None));
+static LAST_KEY_DOWN: Lazy<Mutex<Option<(String, Instant)>>> = Lazy::new(|| Mutex::new(None));
 
-pub fn set_egui_context_for_hooks(_ctx: eframe::egui::Context) {}
+pub fn set_egui_context_for_hooks(ctx: eframe::egui::Context) {
+    *HOOK_EGUI_CTX.lock() = Some(ctx);
+}
 
 fn send_hook_event(ev: LowLevelInputEvent) {
     if let Some(ref tx) = *HOOK_EVENT_SENDER.lock() {
         let _ = tx.send(ev);
+    }
+}
+
+fn wake_egui_on_keyboard() {
+    let ctx_opt = HOOK_EGUI_CTX.lock().clone();
+    if let Some(ctx) = ctx_opt {
+        ctx.request_repaint();
     }
 }
 
@@ -448,28 +458,44 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-        if key_name == "ctrl" || key_name == "shift" || key_name == "alt" {
-            let mut mods = HELD_MODIFIERS.lock();
+        if key_name != "ctrl" && key_name != "shift" && key_name != "alt" && (is_down || is_up) {
             if is_down {
-                mods.insert(key_name);
-            } else if is_up {
-                mods.remove(&key_name);
-            }
-        } else if is_down || is_up {
-            let full_key = {
-                let mods = HELD_MODIFIERS.lock();
-                if mods.is_empty() {
-                    key_name
-                } else {
-                    let mut parts = Vec::with_capacity(4);
-                    for m in &["ctrl", "alt", "shift"] {
-                        if mods.contains(*m) {
-                            parts.push((*m).to_string());
-                        }
+                let now = Instant::now();
+                let mut last = LAST_KEY_DOWN.lock();
+                if let Some((ref prev_key, prev_time)) = *last {
+                    if prev_key == &key_name
+                        && now.duration_since(prev_time) < Duration::from_millis(180)
+                    {
+                        return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
                     }
-                    parts.push(key_name);
-                    parts.join("+")
                 }
+                *last = Some((key_name.clone(), now));
+            } else {
+                let mut last = LAST_KEY_DOWN.lock();
+                if last
+                    .as_ref()
+                    .map(|(k, _)| k == &key_name)
+                    .unwrap_or(false)
+                {
+                    *last = None;
+                }
+            }
+
+            let mut parts: Vec<&str> = Vec::with_capacity(3);
+            if GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
+                parts.push("ctrl");
+            }
+            if GetAsyncKeyState(VK_MENU.0 as i32) < 0 {
+                parts.push("alt");
+            }
+            if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+                parts.push("shift");
+            }
+
+            let full_key = if parts.is_empty() {
+                key_name
+            } else {
+                format!("{}+{}", parts.join("+"), key_name)
             };
 
             let ev = if is_down {
@@ -479,6 +505,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             };
 
             send_hook_event(ev);
+            wake_egui_on_keyboard();
         }
     }
     CallNextHookEx(HHOOK::default(), n_code, w_param, l_param)

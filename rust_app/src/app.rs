@@ -211,7 +211,7 @@ impl AutoFlowApp {
             active_file_menu: None,
             is_minimized_to_tray: false,
             compact_floating_mode: false,
-            show_topmost_hud: false,
+            show_topmost_hud: true,
             hook_rx,
             player_tx,
             player_rx,
@@ -810,6 +810,9 @@ impl AutoFlowApp {
                     self.is_minimized_to_tray = false;
                     WindowsTrayManager::set_main_window_tray_state(false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayEvent::MinimizedToTray => {
+                    self.is_minimized_to_tray = true;
                 }
                 TrayEvent::StartPlayback => {
                     self.start_playback();

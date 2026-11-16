@@ -11,38 +11,39 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CW_USEDEFAULT, GWL_EXSTYLE, HICON, HWND_BOTTOM, HWND_TOP, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG,
+    DestroyMenu, DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, LoadIconW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CW_USEDEFAULT, GWL_EXSTYLE, HICON, HWND_BOTTOM, HWND_TOP, ICON_BIG, ICON_SMALL,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, MSG,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPEDWINDOW,
+    WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 const EMBEDDED_TRAY_ICO: &[u8] = include_bytes!("../assets/autoflow.ico");
 const EMBEDDED_TRAY_PNG: &[u8] = include_bytes!("../assets/autoflow_preview.png");
 
-/// Створює нативний `HICON` (32×32 BGRA) безпосередньо в пам'яті з вбудованих ресурсів програми,
-/// щоб значок у системному треї Windows завжди мав яскраву тематичну іконку незалежно від зовнішніх файлів.
-unsafe fn create_embedded_tray_hicon(ico_path: &PathBuf) -> HICON {
-    // 1. Найнадійніший спосіб: генеруємо стандартний 32x32 32-bit BGRA DIB буфер прямо з PNG у пам'яті
+/// Створює нативний `HICON` (`sz × sz` BGRA) безпосередньо в пам'яті з вбудованих ресурсів програми,
+/// щоб значок у системному треї та Центрі сповіщень Windows завжди мав яскраву тематичну іконку.
+unsafe fn create_embedded_tray_hicon(ico_path: &PathBuf, sz: u32) -> HICON {
+    // 1. Найнадійніший спосіб: генеруємо стандартний sz×sz 32-bit BGRA DIB буфер прямо з PNG у пам'яті
     if let Ok(img) = image::load_from_memory(EMBEDDED_TRAY_PNG) {
         let rgba = img
-            .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+            .resize_exact(sz, sz, image::imageops::FilterType::Lanczos3)
             .into_rgba8();
-        let sz: u32 = 32;
-        let and_stride: usize = 4; // ((32 + 31) / 32) * 4
+        let and_stride: usize = (((sz as usize) + 31) / 32) * 4;
         let mut dib = Vec::with_capacity(40 + (sz * sz * 4) as usize + and_stride * (sz as usize));
 
         // BITMAPINFOHEADER (40 байт)
@@ -76,7 +77,7 @@ unsafe fn create_embedded_tray_hicon(ico_path: &PathBuf) -> HICON {
         dib.extend_from_slice(&and_mask);
 
         if let Ok(hicon) =
-            CreateIconFromResourceEx(&dib, true, 0x00030000, 32, 32, LR_DEFAULTCOLOR)
+            CreateIconFromResourceEx(&dib, true, 0x00030000, sz as i32, sz as i32, LR_DEFAULTCOLOR)
         {
             if !hicon.is_invalid() {
                 return hicon;
@@ -84,7 +85,7 @@ unsafe fn create_embedded_tray_hicon(ico_path: &PathBuf) -> HICON {
         }
     }
 
-    // 2. Резервний спосіб: витягуємо 32x32 фрейм із вбудованого autoflow.ico
+    // 2. Резервний спосіб: витягуємо відповідний фрейм із вбудованого autoflow.ico
     if EMBEDDED_TRAY_ICO.len() > 6 {
         let count = u16::from_le_bytes([EMBEDDED_TRAY_ICO[4], EMBEDDED_TRAY_ICO[5]]) as usize;
         for i in 0..count {
@@ -103,7 +104,9 @@ unsafe fn create_embedded_tray_hicon(ico_path: &PathBuf) -> HICON {
                     EMBEDDED_TRAY_ICO[entry_off + 14],
                     EMBEDDED_TRAY_ICO[entry_off + 15],
                 ]) as usize;
-                if (w == 32 || w == 16) && data_off + size <= EMBEDDED_TRAY_ICO.len() {
+                if (w as u32 == sz || w == 32 || w == 48)
+                    && data_off + size <= EMBEDDED_TRAY_ICO.len()
+                {
                     let slice = &EMBEDDED_TRAY_ICO[data_off..data_off + size];
                     if let Ok(hicon) = CreateIconFromResourceEx(
                         slice,
@@ -135,8 +138,8 @@ unsafe fn create_embedded_tray_hicon(ico_path: &PathBuf) -> HICON {
             None,
             &ico_h,
             IMAGE_ICON,
-            32,
-            32,
+            sz as i32,
+            sz as i32,
             LR_LOADFROMFILE | LR_DEFAULTCOLOR,
         ) {
             return HICON(handle.0);
@@ -146,7 +149,37 @@ unsafe fn create_embedded_tray_hicon(ico_path: &PathBuf) -> HICON {
     LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
 }
 
+/// Завантажує малу (32×32 для трею) та велику (48×48 для Центру сповіщень Windows) іконки.
+unsafe fn load_tray_icons(ico_path: &PathBuf) -> (HICON, HICON) {
+    if !ico_path.exists() {
+        let _ = std::fs::write(ico_path, EMBEDDED_TRAY_ICO);
+    }
+
+    let load_size = |sz: i32| -> HICON {
+        if ico_path.exists() {
+            let ico_h = HSTRING::from(ico_path.to_string_lossy().as_ref());
+            if let Ok(handle) = LoadImageW(
+                None,
+                &ico_h,
+                IMAGE_ICON,
+                sz,
+                sz,
+                LR_LOADFROMFILE | LR_DEFAULTCOLOR,
+            ) {
+                let h = HICON(handle.0);
+                if !h.is_invalid() {
+                    return h;
+                }
+            }
+        }
+        create_embedded_tray_hicon(ico_path, sz as u32)
+    };
+
+    (load_size(32), load_size(48))
+}
+
 const WM_TRAYICON: u32 = WM_USER + 20;
+const TIMER_MINIMIZE_WATCH_ID: usize = 1;
 
 const CMD_RESTORE: usize = 1001;
 const CMD_START: usize = 1002;
@@ -157,6 +190,7 @@ const CMD_EXIT: usize = 1005;
 #[derive(Debug, Clone)]
 pub enum TrayEvent {
     RestoreWindow,
+    MinimizedToTray,
     StartPlayback,
     StopPlayback,
     OpenHotkeys,
@@ -168,6 +202,8 @@ struct TraySharedState {
     main_hwnd: isize,
     is_hidden_in_tray: bool,
     saved_pos: (i32, i32),
+    hicon_small: isize,
+    hicon_large: isize,
     tx: Option<Sender<TrayEvent>>,
     egui_ctx: Option<eframe::egui::Context>,
     start_hk: String,
@@ -180,6 +216,8 @@ static TRAY_STATE: Lazy<Mutex<TraySharedState>> = Lazy::new(|| {
         main_hwnd: 0,
         is_hidden_in_tray: false,
         saved_pos: (120, 80),
+        hicon_small: 0,
+        hicon_large: 0,
         tx: None,
         egui_ctx: None,
         start_hk: "F6".to_string(),
@@ -187,6 +225,7 @@ static TRAY_STATE: Lazy<Mutex<TraySharedState>> = Lazy::new(|| {
     })
 });
 
+#[allow(dead_code)]
 pub const MAIN_WINDOW_TITLE: &str = "⚡ AutoFlow Assistant [Native Rust + windows-rs + SIMD Edition]";
 
 fn send_tray_event(ev: TrayEvent) {
@@ -202,19 +241,68 @@ fn send_tray_event(ev: TrayEvent) {
     }
 }
 
+struct EnumMainCtx {
+    target_pid: u32,
+    found_hwnd: isize,
+}
+
+unsafe extern "system" fn enum_main_window_proc(hwnd: HWND, l_param: LPARAM) -> BOOL {
+    let ctx = &mut *(l_param.0 as *mut EnumMainCtx);
+    let mut pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == ctx.target_pid {
+        let mut class_buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut class_buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if cls == "Window Class" {
+                ctx.found_hwnd = hwnd.0 as isize;
+                return BOOL(0);
+            }
+        }
+    }
+    BOOL(1)
+}
+
 unsafe fn find_or_cache_main_hwnd() -> Option<HWND> {
     {
         let cached = TRAY_STATE.lock().main_hwnd;
         if cached != 0 {
-            return Some(HWND(cached as *mut std::ffi::c_void));
+            let hwnd = HWND(cached as *mut std::ffi::c_void);
+            if IsWindow(hwnd).as_bool() {
+                return Some(hwnd);
+            }
+            TRAY_STATE.lock().main_hwnd = 0;
         }
     }
-    let title_h = HSTRING::from(MAIN_WINDOW_TITLE);
-    if let Ok(hwnd) = FindWindowW(None, &title_h) {
-        if !hwnd.0.is_null() {
-            TRAY_STATE.lock().main_hwnd = hwnd.0 as isize;
-            return Some(hwnd);
+
+    let mut ctx = EnumMainCtx {
+        target_pid: GetCurrentProcessId(),
+        found_hwnd: 0,
+    };
+    let _ = EnumWindows(
+        Some(enum_main_window_proc),
+        LPARAM(&mut ctx as *mut EnumMainCtx as isize),
+    );
+    if ctx.found_hwnd != 0 {
+        let hwnd = HWND(ctx.found_hwnd as *mut std::ffi::c_void);
+        let (h_small, h_large) = {
+            let mut st = TRAY_STATE.lock();
+            st.main_hwnd = ctx.found_hwnd;
+            (st.hicon_small, st.hicon_large)
+        };
+        if h_small != 0 {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(h_small),
+            );
         }
+        if h_large != 0 {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(h_large));
+        }
+        return Some(hwnd);
     }
     None
 }
@@ -233,6 +321,18 @@ unsafe extern "system" fn tray_wnd_proc(
     l_param: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_TIMER => {
+            if w_param.0 == TIMER_MINIMIZE_WATCH_ID {
+                if let Some(main_hwnd) = find_or_cache_main_hwnd() {
+                    if IsIconic(main_hwnd).as_bool() {
+                        let _ = ShowWindow(main_hwnd, SW_RESTORE);
+                        WindowsTrayManager::set_main_window_tray_state(true);
+                        send_tray_event(TrayEvent::MinimizedToTray);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_TRAYICON => {
             let event_code = (l_param.0 & 0xFFFF) as u32;
             if event_code == WM_LBUTTONUP || event_code == WM_LBUTTONDBLCLK {
@@ -340,12 +440,18 @@ impl WindowsTrayManager {
         thread::spawn(move || unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("AutoFlowNativeTrayWndClass");
-            let hicon = create_embedded_tray_hicon(&ico_path);
+            let (hicon_small, hicon_large) = load_tray_icons(&ico_path);
+
+            {
+                let mut st = TRAY_STATE.lock();
+                st.hicon_small = hicon_small.0 as isize;
+                st.hicon_large = hicon_large.0 as isize;
+            }
 
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(tray_wnd_proc),
                 hInstance: hinst.into(),
-                hIcon: hicon,
+                hIcon: hicon_small,
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -377,10 +483,12 @@ impl WindowsTrayManager {
             nid.uID = 1;
             nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             nid.uCallbackMessage = WM_TRAYICON;
-            nid.hIcon = hicon;
+            nid.hIcon = hicon_small;
+            nid.hBalloonIcon = hicon_large;
             copy_wide_truncated(&mut nid.szTip, &tip_owned);
 
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            let _ = SetTimer(hwnd, TIMER_MINIMIZE_WATCH_ID, 80, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0).as_bool() {
@@ -412,7 +520,10 @@ impl WindowsTrayManager {
     }
 
     pub fn show_balloon(title: &str, message: &str) {
-        let hwnd_val = TRAY_STATE.lock().hwnd;
+        let (hwnd_val, hicon_small, hicon_large) = {
+            let st = TRAY_STATE.lock();
+            (st.hwnd, st.hicon_small, st.hicon_large)
+        };
         if hwnd_val == 0 {
             return;
         }
@@ -421,8 +532,14 @@ impl WindowsTrayManager {
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = HWND(hwnd_val as *mut std::ffi::c_void);
             nid.uID = 1;
-            nid.uFlags = NIF_INFO;
-            nid.dwInfoFlags = NIIF_INFO;
+            nid.uFlags = NIF_INFO | NIF_ICON;
+            nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+            if hicon_small != 0 {
+                nid.hIcon = HICON(hicon_small as *mut std::ffi::c_void);
+            }
+            if hicon_large != 0 {
+                nid.hBalloonIcon = HICON(hicon_large as *mut std::ffi::c_void);
+            }
             copy_wide_truncated(&mut nid.szInfoTitle, title);
             copy_wide_truncated(&mut nid.szInfo, message);
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
