@@ -52,8 +52,11 @@ fn resolve_project_root_dir() -> PathBuf {
 }
 
 fn main() -> eframe::Result<()> {
-    // Встановлюємо точне масштабування Per-Monitor DPI v2 для безпомилкових координат UIA та скріншотів
+    // Встановлюємо AppUserModelID та точне масштабування Per-Monitor DPI v2
     unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            windows::core::w!("AutoFlow.Assistant"),
+        );
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 

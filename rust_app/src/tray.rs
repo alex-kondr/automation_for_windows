@@ -4,19 +4,27 @@
 //! - Контекстне меню правою кнопкою миші (Розгорнути, Старт, Стоп, Гарячі клавіші, Вихід)
 //! - Спливаючі підказки (Balloon Notifications) при згортанні у фоновий режим
 
+use image::{imageops::FilterType, ImageFormat};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::thread;
 
 use windows::core::{w, HSTRING, PCWSTR};
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    SetCurrentProcessExplicitAppUserModelID, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE,
+    NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -178,6 +186,115 @@ unsafe fn load_tray_icons(ico_path: &PathBuf) -> (HICON, HICON) {
     (load_size(32), load_size(48))
 }
 
+pub const APP_USER_MODEL_ID: &str = "AutoFlow.Assistant";
+
+unsafe fn set_hkcu_reg_sz(subkey: &str, value_name: &str, value_data: &str) {
+    let mut hkey = HKEY::default();
+    let subkey_h = HSTRING::from(subkey);
+    if RegCreateKeyW(HKEY_CURRENT_USER, &subkey_h, &mut hkey).is_ok() {
+        let val_name_h = HSTRING::from(value_name);
+        let wide: Vec<u16> = value_data
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+        let _ = RegSetValueExW(hkey, &val_name_h, 0, REG_SZ, Some(bytes));
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+/// Записує 64×64 PNG-іконку для сповіщень Windows, оновлює застарілий кеш `NotifyIconGeneratedAumid_*.png`
+/// і реєструє `AppUserModelId` (`DisplayName`, `IconUri`, `IconBackgroundColor`), щоб іконка
+/// відображалась і у верхньому лівому куті спливаючого сповіщення Windows.
+fn ensure_notification_aumid_and_icons() -> String {
+    let temp_dir = std::env::temp_dir();
+    let icon_path = temp_dir.join("autoflow_notification_icon.png");
+    let icon_path_str = icon_path.to_string_lossy().to_string();
+
+    if let Ok(img) = image::load_from_memory(EMBEDDED_TRAY_PNG) {
+        let resized = img.resize_exact(64, 64, FilterType::Lanczos3);
+        let mut cursor = Cursor::new(Vec::with_capacity(8192));
+        if resized.write_to(&mut cursor, ImageFormat::Png).is_ok() {
+            let png_bytes = cursor.into_inner();
+            let _ = std::fs::write(&icon_path, &png_bytes);
+            let _ = std::fs::write(
+                temp_dir.join("NotifyIconGeneratedAumid_5424267325789331299.png"),
+                &png_bytes,
+            );
+            if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let name = fname.to_string_lossy();
+                    if name.starts_with("NotifyIconGeneratedAumid_") && name.ends_with(".png") {
+                        if let Ok(meta) = entry.metadata() {
+                            if meta.len() == 1260 {
+                                let _ = std::fs::write(entry.path(), &png_bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_USER_MODEL_ID));
+        for aumid in [
+            APP_USER_MODEL_ID,
+            "NotifyIconGeneratedAumid_5424267325789331299",
+        ] {
+            let subkey = format!(r"Software\Classes\AppUserModelId\{}", aumid);
+            set_hkcu_reg_sz(&subkey, "DisplayName", "AutoFlow Assistant");
+            set_hkcu_reg_sz(&subkey, "IconUri", &icon_path_str);
+            set_hkcu_reg_sz(&subkey, "IconBackgroundColor", "00000000");
+        }
+    }
+
+    icon_path_str
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+unsafe fn try_show_winrt_toast(
+    title: &str,
+    message: &str,
+    notify_icon_path: &str,
+) -> windows::core::Result<()> {
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let logo_xml = if !notify_icon_path.is_empty() {
+        let file_uri = format!(
+            "file:///{}",
+            notify_icon_path.replace('\\', "/").replace(' ', "%20")
+        );
+        format!(
+            r#"<image placement="appLogoOverride" src="{}"/>"#,
+            escape_xml(&file_uri)
+        )
+    } else {
+        String::new()
+    };
+
+    let xml = format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{}</binding></visual></toast>"#,
+        escape_xml(title),
+        escape_xml(message),
+        logo_xml
+    );
+
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(xml))?;
+    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    let notifier =
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))?;
+    notifier.Show(&toast)
+}
+
 const WM_TRAYICON: u32 = WM_USER + 20;
 const TIMER_MINIMIZE_WATCH_ID: usize = 1;
 
@@ -204,6 +321,7 @@ struct TraySharedState {
     saved_pos: (i32, i32),
     hicon_small: isize,
     hicon_large: isize,
+    notify_icon_path: String,
     tx: Option<Sender<TrayEvent>>,
     egui_ctx: Option<eframe::egui::Context>,
     start_hk: String,
@@ -218,6 +336,7 @@ static TRAY_STATE: Lazy<Mutex<TraySharedState>> = Lazy::new(|| {
         saved_pos: (120, 80),
         hicon_small: 0,
         hicon_large: 0,
+        notify_icon_path: String::new(),
         tx: None,
         egui_ctx: None,
         start_hk: "F6".to_string(),
@@ -438,14 +557,17 @@ impl WindowsTrayManager {
         let tip_owned = tooltip.to_string();
 
         thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("AutoFlowNativeTrayWndClass");
+            let notify_icon_path = ensure_notification_aumid_and_icons();
             let (hicon_small, hicon_large) = load_tray_icons(&ico_path);
 
             {
                 let mut st = TRAY_STATE.lock();
                 st.hicon_small = hicon_small.0 as isize;
                 st.hicon_large = hicon_large.0 as isize;
+                st.notify_icon_path = notify_icon_path;
             }
 
             let wc = WNDCLASSW {
@@ -460,7 +582,7 @@ impl WindowsTrayManager {
             let hwnd = match CreateWindowExW(
                 Default::default(),
                 class_name,
-                w!("AutoFlowTray"),
+                w!("AutoFlow Assistant"),
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -474,6 +596,19 @@ impl WindowsTrayManager {
                 Ok(h) => h,
                 Err(_) => return,
             };
+
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(hicon_small.0 as isize),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(hicon_large.0 as isize),
+            );
 
             TRAY_STATE.lock().hwnd = hwnd.0 as isize;
 
@@ -520,14 +655,22 @@ impl WindowsTrayManager {
     }
 
     pub fn show_balloon(title: &str, message: &str) {
-        let (hwnd_val, hicon_small, hicon_large) = {
+        let (hwnd_val, hicon_small, hicon_large, notify_icon_path) = {
             let st = TRAY_STATE.lock();
-            (st.hwnd, st.hicon_small, st.hicon_large)
+            (
+                st.hwnd,
+                st.hicon_small,
+                st.hicon_large,
+                st.notify_icon_path.clone(),
+            )
         };
-        if hwnd_val == 0 {
-            return;
-        }
         unsafe {
+            if try_show_winrt_toast(title, message, &notify_icon_path).is_ok() {
+                return;
+            }
+            if hwnd_val == 0 {
+                return;
+            }
             let mut nid = NOTIFYICONDATAW::default();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = HWND(hwnd_val as *mut std::ffi::c_void);
