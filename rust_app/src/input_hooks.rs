@@ -23,6 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_SHIFT,
     VK_SPACE, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, SetCursorPos, SetWindowsHookExW,
@@ -509,6 +510,27 @@ unsafe extern "system" fn low_level_keyboard_proc(
         }
     }
     CallNextHookEx(HHOOK::default(), n_code, w_param, l_param)
+}
+
+/// Скасовує підписку `winit` на raw input миші та клавіатури.
+///
+/// `winit` підписує процес на raw input, поки його вікно активне, а Windows не викликає
+/// `WH_KEYBOARD_LL` процесу, який сам отримує raw input клавіатури. Через це F12 та інші гарячі
+/// клавіші не спрацьовували, коли вікно програми було активним. Самому egui raw input не потрібен:
+/// він працює зі звичайними повідомленнями вікна.
+pub fn release_raw_input_devices() {
+    const USAGE_PAGE_GENERIC: u16 = 0x01;
+    const USAGE_MOUSE: u16 = 0x02;
+    const USAGE_KEYBOARD: u16 = 0x06;
+    let devices = [USAGE_MOUSE, USAGE_KEYBOARD].map(|usage| RAWINPUTDEVICE {
+        usUsagePage: USAGE_PAGE_GENERIC,
+        usUsage: usage,
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND(std::ptr::null_mut()),
+    });
+    unsafe {
+        let _ = RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
 }
 
 /// Запускає фоновий потік Win32 Message Loop із низькорівневими хуками `WH_MOUSE_LL` та `WH_KEYBOARD_LL`.

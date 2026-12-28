@@ -9,10 +9,13 @@ use crate::input_hooks::{
     execute_direct_print, get_cursor_pos, mouse_click_at, mouse_click_in_place,
     mouse_double_click_at, play_beep, scroll_list_to_bottom, type_key_combo,
 };
-use crate::models::{get_key_display_name, DetectedFile, Workflow, WorkflowAction};
+use crate::models::{
+    get_key_display_name, DetectedFile, Workflow, WorkflowAction, ACTION_WAIT_PDF_OPEN,
+};
 use crate::ocr_and_gemini::{
     detect_files_with_priority, find_element_on_screen_hybrid, is_gemini_available,
 };
+use crate::pdf_monitor::PdfMonitor;
 use crate::simd_vision::VisionMatcher;
 use crate::uia_manager::UIAManager;
 use chrono::Local;
@@ -61,6 +64,10 @@ pub struct PlayerSyncState {
     pub file_menu_cvar: Condvar,
     pub jump_to_step_idx: Mutex<Option<usize>>,
     pub last_executed_step_idx: Mutex<Option<usize>>,
+    /// Зв'язок із «PDF Майстернею»; є лише під час виконання сценарію з кроками очікування.
+    pub pdf_monitor: Mutex<Option<Arc<PdfMonitor>>>,
+    /// Зараз виконується крок «Очікувати відкриття / закриття».
+    pub pdf_waiting: AtomicBool,
 }
 
 impl Default for PlayerSyncState {
@@ -72,6 +79,8 @@ impl Default for PlayerSyncState {
             file_menu_cvar: Condvar::new(),
             jump_to_step_idx: Mutex::new(None),
             last_executed_step_idx: Mutex::new(None),
+            pdf_monitor: Mutex::new(None),
+            pdf_waiting: AtomicBool::new(false),
         }
     }
 }
@@ -125,6 +134,19 @@ impl ActionPlayer {
         *self.sync.last_executed_step_idx.lock()
     }
 
+    pub fn is_waiting_for_pdf(&self) -> bool {
+        self.sync.pdf_waiting.load(Ordering::SeqCst)
+    }
+
+    /// Людина працює у вікні «PDF Майстерні», а сценарій чекає на документ.
+    pub fn is_user_working_in_pdf(&self) -> bool {
+        if !self.is_waiting_for_pdf() {
+            return false;
+        }
+        let monitor = self.sync.pdf_monitor.lock().clone();
+        monitor.is_some_and(|m| m.is_reader_foreground())
+    }
+
     pub fn play(
         &self,
         workflow: Workflow,
@@ -133,6 +155,7 @@ impl ActionPlayer {
         pause_between_cycles: bool,
         start_step: usize,
         end_step: Option<usize>,
+        pdf_pipe_name: String,
         ui_tx: Sender<PlayerUiEvent>,
     ) {
         if self.is_running.load(Ordering::SeqCst) {
@@ -152,6 +175,19 @@ impl ActionPlayer {
             let mut success = true;
             let mut finish_msg = "Сценарій успішно виконано!".to_string();
 
+            // Підключаємося до першої дії: подій, надісланих раніше, канал не повторює.
+            let pdf = workflow
+                .actions
+                .iter()
+                .any(WorkflowAction::is_pdf_wait)
+                .then(|| Arc::new(PdfMonitor::start(&pdf_pipe_name)));
+            *sync.pdf_monitor.lock() = pdf.clone();
+            let pdf_journal = |f: fn(&mut crate::pdf_monitor::PdfJournal)| {
+                if let Some(monitor) = &pdf {
+                    monitor.with_journal(f);
+                }
+            };
+
             'cycle_loop: for cycle in 1..=total_cycles {
                 if abort_req.load(Ordering::SeqCst) {
                     break;
@@ -161,6 +197,7 @@ impl ActionPlayer {
                     cycle,
                     total_cycles,
                 });
+                pdf_journal(|j| j.begin_cycle());
 
                 if cycle > 1 && pause_between_cycles {
                     let pause_act = WorkflowAction {
@@ -202,6 +239,7 @@ impl ActionPlayer {
                     }
                     if let Some(jump_target) = sync.jump_to_step_idx.lock().take() {
                         idx = jump_target.min(total_steps.saturating_sub(1));
+                        pdf_journal(|j| j.forget_tracked());
                     }
 
                     let action = &actions[idx];
@@ -212,6 +250,7 @@ impl ActionPlayer {
                     });
 
                     if action.action_type == "checkpoint" {
+                        pdf_journal(|j| j.end_block());
                         if !wait_for_checkpoint(
                             &sync,
                             &abort_req,
@@ -227,6 +266,11 @@ impl ActionPlayer {
                         }
                     } else {
                         *sync.last_executed_step_idx.lock() = Some(idx);
+                        if action.is_pdf_wait() {
+                            pdf_journal(|j| j.end_block());
+                        } else {
+                            pdf_journal(|j| j.begin_action());
+                        }
                         if let Err(err) = execute_single_action(
                             action,
                             &workflow,
@@ -244,6 +288,7 @@ impl ActionPlayer {
 
                     if let Some(jump_target) = sync.jump_to_step_idx.lock().take() {
                         idx = jump_target.min(total_steps.saturating_sub(1));
+                        pdf_journal(|j| j.forget_tracked());
                     } else {
                         idx += 1;
                     }
@@ -255,6 +300,7 @@ impl ActionPlayer {
                 play_beep(1200, 100);
             }
 
+            *sync.pdf_monitor.lock() = None;
             is_running.store(false, Ordering::SeqCst);
             if abort_req.load(Ordering::SeqCst) {
                 success = false;
@@ -307,6 +353,79 @@ fn wait_for_checkpoint(
     }
 
     !matches!(guard.as_deref(), Some("abort"))
+}
+
+/// Крок «Очікувати відкриття» / «Очікувати закриття». Часом не обмежений: людина може працювати
+/// з документом годинами. Перервати можна кнопкою «Далі», поверненням до іншого кроку або «Стоп».
+fn wait_for_pdf(
+    action: &WorkflowAction,
+    abort_req: &Arc<AtomicBool>,
+    sync: &Arc<PlayerSyncState>,
+    ui_tx: &Sender<PlayerUiEvent>,
+) -> Result<(), String> {
+    let monitor = sync
+        .pdf_monitor
+        .lock()
+        .clone()
+        .ok_or("немає зв'язку з PDF Майстернею")?;
+    let waits_open = action.action_type == ACTION_WAIT_PDF_OPEN;
+
+    *sync.checkpoint_response.lock() = None;
+    sync.pdf_waiting.store(true, Ordering::SeqCst);
+    let mut last_status = String::new();
+    let outcome = loop {
+        if abort_req.load(Ordering::SeqCst) || sync.jump_to_step_idx.lock().is_some() {
+            break None;
+        }
+        if sync.checkpoint_response.lock().take().is_some() {
+            break Some("⏩ Продовжено вручну, без сигналу від PDF Майстерні".to_string());
+        }
+
+        let found = monitor.wait_and_check(Duration::from_millis(100), |journal| {
+            if waits_open {
+                journal.take_opened()
+            } else {
+                journal.take_closed()
+            }
+        });
+        if let Some(doc) = found {
+            break Some(if waits_open {
+                format!("✅ Відкрито: {}", doc.file_name())
+            } else if doc.final_path.is_some() {
+                format!("✅ Закрито: {}", doc.file_name())
+            } else {
+                format!("✅ Закрито (зв'язок обірвався): {}", doc.file_name())
+            });
+        }
+
+        let status = monitor.with_journal(|journal| {
+            if waits_open {
+                if let Some(problem) = journal.open_problem() {
+                    return format!("⚠️ {}. Відкрийте документ ще раз", problem);
+                }
+            }
+            match (waits_open, journal.is_connected(), journal.awaited_name()) {
+                (true, true, _) => "⏳ Очікую відкриття PDF...".to_string(),
+                (false, _, Some(name)) => format!("⏳ Очікую закриття: {}", name),
+                (false, true, None) => "⏳ Очікую закриття PDF...".to_string(),
+                (_, false, _) => "⏳ Очікую запуску PDF Майстерні...".to_string(),
+            }
+        });
+        if status != last_status {
+            let _ = ui_tx.send(PlayerUiEvent::VisionStatus(status.clone()));
+            last_status = status;
+        }
+    };
+    sync.pdf_waiting.store(false, Ordering::SeqCst);
+
+    if let Some(message) = outcome {
+        let _ = ui_tx.send(PlayerUiEvent::VisionStatus(message));
+        if !waits_open {
+            // Людина щойно закрила документ: попереджаємо, що далі знову працює автоматизатор.
+            play_beep(880, 120);
+        }
+    }
+    Ok(())
 }
 
 fn resolve_click_coordinates(
@@ -448,6 +567,11 @@ fn execute_single_action(
 
     if abort_req.load(Ordering::SeqCst) || sync.jump_to_step_idx.lock().is_some() {
         return Ok(());
+    }
+
+    // 0. Очікування сигналу від «PDF Майстерні»
+    if action.is_pdf_wait() {
+        return wait_for_pdf(action, abort_req, sync, ui_tx);
     }
 
     // 1. Прямий друк PDF

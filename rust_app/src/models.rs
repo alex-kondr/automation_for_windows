@@ -83,6 +83,11 @@ pub fn get_key_display_name(key_str: Option<&str>) -> String {
     }
 }
 
+/// Крок чекає, доки «PDF Майстерня» повідомить, що документ відкрито.
+pub const ACTION_WAIT_PDF_OPEN: &str = "wait_pdf_open";
+/// Крок чекає, доки «PDF Майстерня» повідомить, що документ закрито і файл звільнено.
+pub const ACTION_WAIT_PDF_CLOSED: &str = "wait_pdf_closed";
+
 fn default_delay() -> f64 {
     0.2
 }
@@ -255,6 +260,27 @@ impl Default for WorkflowAction {
 }
 
 impl WorkflowAction {
+    pub fn is_pdf_wait(&self) -> bool {
+        self.action_type == ACTION_WAIT_PDF_OPEN || self.action_type == ACTION_WAIT_PDF_CLOSED
+    }
+
+    /// Новий крок «Очікувати відкриття» / «Очікувати закриття».
+    pub fn pdf_wait(action_type: &str) -> Self {
+        let comment = if action_type == ACTION_WAIT_PDF_OPEN {
+            "Очікувати відкриття PDF"
+        } else {
+            "Очікувати закриття PDF"
+        };
+        Self {
+            action_type: action_type.to_string(),
+            target_type: "document".to_string(),
+            delay_before: 0.05,
+            use_vision: false,
+            comment: Some(comment.to_string()),
+            ..Default::default()
+        }
+    }
+
     /// Додає новий знімок елемента до банку шаблонів при повторному навчанні.
     pub fn add_to_bank(&mut self, new_b64: &str) {
         let s = new_b64.trim();
@@ -279,6 +305,10 @@ impl WorkflowAction {
         let detail = if self.action_type == "checkpoint" {
             let t = self.title.as_deref().unwrap_or("Точка перевірки");
             format!("🛑 {}", t)
+        } else if self.action_type == ACTION_WAIT_PDF_OPEN {
+            "📄 Очікувати відкриття PDF".to_string()
+        } else if self.action_type == ACTION_WAIT_PDF_CLOSED {
+            "📕 Очікувати закриття PDF".to_string()
         } else if self.action_type == "scroll_to_bottom" || self.scroll_to_bottom {
             "📜 Прокрутка до низу".to_string()
         } else if self.action_type == "file_selection" || self.show_file_menu {
@@ -494,6 +524,9 @@ pub struct WorkflowMemoryStore {
     pub active_index: usize,
     #[serde(default = "default_transparency_pct")]
     pub overlay_transparency_pct: u8,
+    /// Канал «PDF Майстерні». Порожньо — взяти з її налаштувань.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pdf_pipe_name: String,
     #[serde(default)]
     pub presets: Vec<Workflow>,
 }
@@ -556,6 +589,7 @@ impl WorkflowMemoryStore {
         let store = Self {
             active_index: 0,
             overlay_transparency_pct: 25,
+            pdf_pipe_name: String::new(),
             presets,
         };
         store.save(base_dir);

@@ -8,6 +8,7 @@ mod input_hooks;
 mod memory_arena;
 mod models;
 mod ocr_and_gemini;
+mod pdf_monitor;
 mod player;
 mod recorder;
 mod simd_vision;

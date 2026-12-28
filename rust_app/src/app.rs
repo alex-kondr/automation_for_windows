@@ -3,16 +3,17 @@
 //! лічильники натискань клавіш, плаваючу панель запису, конструктор дій, точки перевірки та гарячі клавіші.
 
 use crate::input_hooks::{
-    get_cursor_pos, play_beep, set_egui_context_for_hooks, start_global_input_hooks,
-    LowLevelInputEvent,
+    get_cursor_pos, play_beep, release_raw_input_devices, set_egui_context_for_hooks,
+    start_global_input_hooks, LowLevelInputEvent,
 };
 use crate::models::{
     get_key_display_name, DetectedFile, HotkeysConfig, Workflow, WorkflowAction,
-    WorkflowMemoryStore, HOTKEY_DEFINITIONS,
+    WorkflowMemoryStore, ACTION_WAIT_PDF_CLOSED, ACTION_WAIT_PDF_OPEN, HOTKEY_DEFINITIONS,
 };
 use crate::ocr_and_gemini::{
     extract_element_text_from_crop, get_gemini_api_key, is_gemini_available, set_gemini_api_key,
 };
+use crate::pdf_monitor::{resolve_pipe_name, DEFAULT_PIPE_NAME};
 use crate::player::{ActionPlayer, PlayerUiEvent};
 use crate::recorder::ActionRecorder;
 use crate::simd_vision::VisionMatcher;
@@ -141,7 +142,11 @@ const ACTION_TYPE_LABELS: &[&str] = &[
     "📁 Вибір документу (2 області пошуку)",
     "🛑 Очікування підтвердження",
     "📜 Прокрутка до самого низу",
+    "📄 Очікувати відкриття PDF",
+    "📕 Очікувати закриття PDF",
 ];
+
+const PDF_WAIT_HINT: &str = "Сценарій зупиниться і сам продовжиться, щойно «PDF Майстерня» повідомить про документ. Час очікування не обмежено.";
 
 const SPEED_LABELS: &[(&str, f64)] = &[
     ("1.0x (Реальна)", 1.0),
@@ -159,6 +164,7 @@ impl AutoFlowApp {
 
         let (hook_tx, hook_rx) = mpsc::channel();
         set_egui_context_for_hooks(cc.egui_ctx.clone());
+        release_raw_input_devices();
         start_global_input_hooks(hook_tx);
 
         let (player_tx, player_rx) = mpsc::channel();
@@ -599,6 +605,7 @@ impl AutoFlowApp {
             self.pause_between_cycles,
             start_step,
             end_step,
+            resolve_pipe_name(&self.memory_store.pdf_pipe_name),
             self.player_tx.clone(),
         );
     }
@@ -696,7 +703,11 @@ impl AutoFlowApp {
     }
 
     fn infer_action_type_index(act: &WorkflowAction) -> usize {
-        if act.action_type == "scroll_to_bottom" || act.scroll_to_bottom {
+        if act.action_type == ACTION_WAIT_PDF_OPEN {
+            10
+        } else if act.action_type == ACTION_WAIT_PDF_CLOSED {
+            11
+        } else if act.action_type == "scroll_to_bottom" || act.scroll_to_bottom {
             9
         } else if act.action_type == "key_press"
             && act.key.as_deref().unwrap_or("").eq_ignore_ascii_case("ctrl+p")
@@ -971,6 +982,7 @@ impl AutoFlowApp {
                 border_rgb,
                 header_rgb,
                 is_paused: self.recorder.is_paused,
+                is_waiting: false,
                 target_mode_area: self.recorder.current_target_type == "area",
                 transparency_pct,
                 hk_cp,
@@ -1006,6 +1018,7 @@ impl AutoFlowApp {
                 border_rgb: (245, 158, 11),
                 header_rgb: (251, 191, 36),
                 is_paused: false,
+                is_waiting: false,
                 target_mode_area: false,
                 transparency_pct,
                 hk_cp,
@@ -1019,17 +1032,25 @@ impl AutoFlowApp {
             let cur_idx = self.running_row.unwrap_or(0);
             let step_num = cur_idx + 1;
             let total = self.workflow.actions.len().max(1);
+            let waiting_pdf = self.player.is_waiting_for_pdf();
             TopmostStatusOverlay::update_state(OverlayData {
                 kind: OverlayKind::Playing,
-                header_text: format!("▶️ ВИКОНАННЯ  •  Крок {}/{}", step_num, total),
-                detail_text: self.progress_text.clone(),
-                hotkey_hint: format!(
-                    "[{}] Стоп | [{}] Повтор | [{}] Трей",
-                    hk_stop, hk_repeat, hk_tray
+                header_text: format!(
+                    "{}  •  Крок {}/{}",
+                    if waiting_pdf { "⏳ ОЧІКУВАННЯ PDF" } else { "▶️ ВИКОНАННЯ" },
+                    step_num,
+                    total
                 ),
+                detail_text: self.progress_text.clone(),
+                hotkey_hint: if waiting_pdf {
+                    format!("[{}] Далі | [{}] Повтор | [{}] Стоп", hk_cp, hk_repeat, hk_stop)
+                } else {
+                    format!("[{}] Стоп | [{}] Повтор | [{}] Трей", hk_stop, hk_repeat, hk_tray)
+                },
                 border_rgb: (16, 185, 129),
                 header_rgb: (52, 211, 153),
                 is_paused: false,
+                is_waiting: waiting_pdf,
                 target_mode_area: false,
                 transparency_pct,
                 hk_cp,
@@ -1248,6 +1269,20 @@ impl AutoFlowApp {
                     return;
                 } else if *key_code == hk_repeat {
                     self.repeat_last_action();
+                    return;
+                }
+            }
+        }
+
+        // Крок «Очікувати відкриття / закриття PDF»
+        if self.player.is_waiting_for_pdf() {
+            if let LowLevelInputEvent::KeyPress { key_code } = &ev {
+                if *key_code == hk_cp {
+                    self.player.resume_from_checkpoint("continue");
+                    return;
+                }
+                // Esc у самій «PDF Майстерні» закриває її панелі й діалоги, а не зупиняє сценарій.
+                if *key_code == hk_stop && self.player.is_user_working_in_pdf() {
                     return;
                 }
             }
@@ -1636,6 +1671,16 @@ impl AutoFlowApp {
                             });
                         }
                         ui.separator();
+                        for (label, action_type) in [
+                            (ACTION_TYPE_LABELS[10], ACTION_WAIT_PDF_OPEN),
+                            (ACTION_TYPE_LABELS[11], ACTION_WAIT_PDF_CLOSED),
+                        ] {
+                            if ui.button(label).on_hover_text(PDF_WAIT_HINT).clicked() {
+                                ui.close_menu();
+                                self.insert_or_push_action(WorkflowAction::pdf_wait(action_type));
+                            }
+                        }
+                        ui.separator();
                         if ui
                             .button("✨ Стартовий набір (Область ➔ До низу ➔ Файл)")
                             .clicked()
@@ -1737,6 +1782,20 @@ impl AutoFlowApp {
                             "⏸ Чекати вибору листа перед циклом",
                         );
                         ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("📄 Канал PDF Майстерні:");
+                            let edit = egui::TextEdit::singleline(&mut self.memory_store.pdf_pipe_name)
+                                .hint_text(DEFAULT_PIPE_NAME)
+                                .desired_width(150.0);
+                            if ui
+                                .add(edit)
+                                .on_hover_text("Порожньо — ім'я каналу береться з налаштувань PDF Майстерні")
+                                .changed()
+                            {
+                                self.memory_store.save(&self.base_dir);
+                            }
+                        });
+                        ui.separator();
                         if ui
                             .button("🤖 Показати / Сховати панель ключа Gemini API")
                             .clicked()
@@ -1831,6 +1890,18 @@ impl AutoFlowApp {
                         .clicked()
                     {
                         self.stop_playback();
+                    }
+
+                    if self.player.is_waiting_for_pdf()
+                        && ui
+                            .button(format!(
+                                "✅ Далі ({})",
+                                self.hk_config.get("checkpoint").to_uppercase()
+                            ))
+                            .on_hover_text("Не чекати на PDF і перейти до наступного кроку")
+                            .clicked()
+                    {
+                        self.player.resume_from_checkpoint("continue");
                     }
 
                     if ui
@@ -2411,6 +2482,27 @@ impl AutoFlowApp {
                     Color32::from_rgb(69, 26, 3),
                     Color32::from_rgb(253, 230, 138),
                 )
+            } else if action.is_pdf_wait() {
+                let (title, detail, fg) = if action.action_type == ACTION_WAIT_PDF_OPEN {
+                    (
+                        "📄 Очікувати відкриття",
+                        "Чекати, доки PDF Майстерня покаже документ",
+                        Color32::from_rgb(125, 211, 252),
+                    )
+                } else {
+                    (
+                        "📕 Очікувати закриття",
+                        "Чекати, доки документ закриють у PDF Майстерні",
+                        Color32::from_rgb(253, 186, 116),
+                    )
+                };
+                (
+                    title.to_string(),
+                    detail.to_string(),
+                    "Сигнал PDF".to_string(),
+                    Color32::from_rgb(12, 45, 62),
+                    fg,
+                )
             } else if action.action_type == "scroll_to_bottom" || action.scroll_to_bottom {
                 (
                     "📜 Прокрутка списку".to_string(),
@@ -2954,6 +3046,9 @@ impl AutoFlowApp {
                                     draft.message = Some(m);
                                 }
                             }
+                            10 | 11 => {
+                                ui.label(PDF_WAIT_HINT);
+                            }
                             _ => {}
                         }
 
@@ -3443,7 +3538,52 @@ impl AutoFlowApp {
                 draft.action_type = "scroll_to_bottom".to_string();
                 draft.scroll_to_bottom = true;
             }
+            10 | 11 => {
+                let action_type = if type_index == 10 {
+                    ACTION_WAIT_PDF_OPEN
+                } else {
+                    ACTION_WAIT_PDF_CLOSED
+                };
+                // Викликається і при виборі типу, і при збереженні: чуже з чернетки прибираємо,
+                // а затримку й коментар, введені для цього самого кроку, лишаємо.
+                let mut fresh = WorkflowAction::pdf_wait(action_type);
+                if draft.action_type == action_type {
+                    fresh.delay_before = draft.delay_before;
+                    fresh.comment = draft.comment.take();
+                }
+                *draft = fresh;
+            }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_wait_types_survive_the_editor() {
+        for (index, action_type) in [(10, ACTION_WAIT_PDF_OPEN), (11, ACTION_WAIT_PDF_CLOSED)] {
+            // Конструктор нової дії починає з чернетки «Клік по області».
+            let mut draft = WorkflowAction {
+                action_type: "area_click".to_string(),
+                target_type: "area".to_string(),
+                x: Some(500),
+                comment: Some("Клік по області списку".to_string()),
+                ..Default::default()
+            };
+            AutoFlowApp::apply_type_preset(index, &mut draft);
+            assert_eq!(draft.action_type, action_type);
+            assert_eq!(AutoFlowApp::infer_action_type_index(&draft), index);
+            assert_eq!((draft.x, draft.target_type.as_str()), (None, "document"));
+            assert_ne!(draft.comment.as_deref(), Some("Клік по області списку"));
+
+            draft.delay_before = 2.5;
+            draft.comment = Some("Моя примітка".to_string());
+            AutoFlowApp::apply_type_preset(index, &mut draft); // повторно під час збереження
+            assert_eq!(draft.delay_before, 2.5);
+            assert_eq!(draft.comment.as_deref(), Some("Моя примітка"));
         }
     }
 }

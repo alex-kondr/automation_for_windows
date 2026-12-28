@@ -78,6 +78,8 @@ pub struct OverlayData {
     pub border_rgb: (u8, u8, u8),
     pub header_rgb: (u8, u8, u8),
     pub is_paused: bool,
+    /// Крок чекає на PDF: показуємо кнопку «Далі», щоб продовжити вручну.
+    pub is_waiting: bool,
     pub target_mode_area: bool,
     pub transparency_pct: u8,
     pub hk_cp: String,
@@ -98,6 +100,7 @@ impl Default for OverlayData {
             border_rgb: (56, 189, 248),
             header_rgb: (56, 189, 248),
             is_paused: false,
+            is_waiting: false,
             target_mode_area: false,
             transparency_pct: 25,
             hk_cp: "F8".to_string(),
@@ -358,6 +361,19 @@ fn rebuild_buttons(st: &mut OverlayInternalState) {
                 bg_rgb: (30, 58, 138),
                 text_rgb: (147, 197, 253),
             });
+
+            if st.data.is_waiting {
+                x -= 3;
+                let cont_w = 58;
+                x -= cont_w;
+                st.buttons.push(OverlayButton {
+                    id: 10,
+                    rect: (x, btn_y1, x + cont_w, btn_y2),
+                    label: "✅ Далі".to_string(),
+                    bg_rgb: (16, 185, 129),
+                    text_rgb: (255, 255, 255),
+                });
+            }
         }
     }
 }
@@ -510,6 +526,7 @@ unsafe fn paint_overlay(hwnd: HWND) {
     let det_max_chars = match data.kind {
         OverlayKind::Recording => 22,
         OverlayKind::Checkpoint => 28,
+        OverlayKind::Playing if data.is_waiting => 34,
         OverlayKind::Playing => 42,
         OverlayKind::Hidden => 30,
     };
