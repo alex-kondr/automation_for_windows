@@ -19,8 +19,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
-    VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_SHIFT,
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
@@ -60,6 +60,7 @@ pub fn move_cursor(x: i32, y: i32) {
 
 /// Натискає кнопку миші у поточній точці курсора без його переміщення.
 pub fn mouse_click_in_place(button: &str) {
+    wait_for_mouse_release();
     let (down_flag, up_flag) = match button.trim().to_lowercase().as_str() {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
@@ -91,8 +92,21 @@ pub fn mouse_click_in_place(button: &str) {
     }
 }
 
+/// Чекає, доки людина відпустить кнопку миші. Кнопки плашки спрацьовують на натискання, тож
+/// наступний крок може початися раніше, ніж палець піднявся, і його клік загубився б.
+fn wait_for_mouse_release() {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let is_held = || unsafe {
+        GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+    };
+    while is_held() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Переміщує курсор у `(x, y)` та виконує клік (left / right / middle).
 pub fn mouse_click_at(x: i32, y: i32, button: &str) {
+    wait_for_mouse_release();
     move_cursor(x, y);
     thread::sleep(Duration::from_millis(12));
     mouse_click_in_place(button);
@@ -100,6 +114,7 @@ pub fn mouse_click_at(x: i32, y: i32, button: &str) {
 
 /// Виконує подвійний лівий клік у точці `(x, y)`.
 pub fn mouse_double_click_at(x: i32, y: i32) {
+    wait_for_mouse_release();
     move_cursor(x, y);
     thread::sleep(Duration::from_millis(12));
     mouse_click_in_place("left");
@@ -312,7 +327,7 @@ pub fn execute_direct_print(file_path: &str, printer_name: &str, print_settings:
             HSTRING::new()
         };
         let dir_h = HSTRING::from(".");
-        let _ = ShellExecuteW(
+        let result = ShellExecuteW(
             HWND(std::ptr::null_mut()),
             &op,
             &file_h,
@@ -320,6 +335,15 @@ pub fn execute_direct_print(file_path: &str, printer_name: &str, print_settings:
             &dir_h,
             SW_HIDE,
         );
+        // За угодою ShellExecute значення до 32 включно — це код помилки.
+        let code = result.0 as isize;
+        if code <= 32 {
+            return Err(match code {
+                31 => "для цього типу файлів у Windows не призначено програму друку".to_string(),
+                5 => "немає доступу до файлу".to_string(),
+                _ => format!("Windows не змогла надіслати файл на друк (код {})", code),
+            });
+        }
     }
     thread::sleep(Duration::from_millis(1200));
     Ok(())

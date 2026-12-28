@@ -6,19 +6,20 @@
 
 use crate::memory_arena::{AlignedBuffer, VisionWorkspaceArena};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use image::{DynamicImage, GenericImageView, ImageBuffer, ImageFormat, Rgba};
+use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 /// Зображення екрана у пам'яті (RGBA/BGRA або RGB).
@@ -28,6 +29,36 @@ pub struct ScreenImage {
     pub height: u32,
     /// Пікселі у форматі RGBA8 (4 байти на піксель), вирівняні по 64 байтах для SIMD.
     pub rgba: AlignedBuffer<u8>,
+}
+
+/// Чи належить видиме в цій точці вікно самій програмі.
+pub fn is_own_window_at(x: i32, y: i32) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(WindowFromPoint(POINT { x, y }), Some(&mut pid));
+    }
+    pid == std::process::id()
+}
+
+fn own_visible_window_rects() -> Vec<(i32, i32, i32, i32)> {
+    unsafe extern "system" fn collect(hwnd: HWND, l_param: LPARAM) -> BOOL {
+        let rects = &mut *(l_param.0 as *mut Vec<(i32, i32, i32, i32)>);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut rc = RECT::default();
+        if pid == std::process::id()
+            && IsWindowVisible(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rc).is_ok()
+        {
+            rects.push((rc.left, rc.top, rc.right, rc.bottom));
+        }
+        BOOL(1)
+    }
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut rects as *mut _ as isize));
+    }
+    rects
 }
 
 impl ScreenImage {
@@ -71,32 +102,32 @@ impl ScreenImage {
         Some(cursor.into_inner())
     }
 
-    /// Кодує зображення у стиснутий JPEG (85% якість) для швидкої передачі в Gemini Vision.
-    pub fn to_jpeg_bytes(&self, max_dim: u32) -> Option<(Vec<u8>, f32, u32, u32)> {
-        let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(self.width, self.height, self.rgba.as_slice().to_vec())?;
-        let dyn_img = DynamicImage::ImageRgba8(buf);
-
-        let (working, scale) = if self.width > max_dim || self.height > max_dim {
-            let s = (max_dim as f32) / (self.width.max(self.height) as f32);
-            let nw = ((self.width as f32) * s).round().max(1.0) as u32;
-            let nh = ((self.height as f32) * s).round().max(1.0) as u32;
-            (
-                dyn_img.resize_exact(nw, nh, image::imageops::FilterType::Triangle),
-                s,
-            )
-        } else {
-            (dyn_img, 1.0)
-        };
-
-        let (w, h) = working.dimensions();
-        let rgb = working.to_rgb8();
-        let mut out = Vec::with_capacity((w * h / 2) as usize);
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
-        encoder
-            .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
-            .ok()?;
-        Some((out, scale, w, h))
+    /// Зафарбовує ті ділянки повного знімка екрана, де видно вікна самої програми.
+    /// У них є назва елемента, який ми шукаємо, і OCR знаходив би її тут, а не в цільовому вікні.
+    pub fn mask_own_windows(&mut self) {
+        const CELL: i32 = 16;
+        let (vx, vy) =
+            unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+        let (w, h) = (self.width as i32, self.height as i32);
+        for (left, top, right, bottom) in own_visible_window_rects() {
+            let (x1, x2) = ((left - vx).max(0), (right - vx).min(w));
+            let (y1, y2) = ((top - vy).max(0), (bottom - vy).min(h));
+            for y in (y1..y2).step_by(CELL as usize) {
+                for x in (x1..x2).step_by(CELL as usize) {
+                    let (cell_x2, cell_y2) = ((x + CELL).min(x2), (y + CELL).min(y2));
+                    // Частину нашого вікна може закривати цільове: її не чіпаємо.
+                    if !is_own_window_at(vx + (x + cell_x2) / 2, vy + (y + cell_y2) / 2) {
+                        continue;
+                    }
+                    let pixels = self.rgba.as_mut_slice();
+                    for row in y..cell_y2 {
+                        let start = ((row * w + x) * 4) as usize;
+                        let end = ((row * w + cell_x2) * 4) as usize;
+                        pixels[start..end].fill(0);
+                    }
+                }
+            }
+        }
     }
 
     pub fn to_png_b64(&self) -> Option<String> {
@@ -817,7 +848,6 @@ impl VisionMatcher {
 mod tests {
     use super::*;
     use crate::models::Workflow;
-    use std::path::Path;
 
     #[test]
     fn test_simd_grayscale_and_canny_and_match() {
@@ -873,12 +903,8 @@ mod tests {
     }
 
     #[test]
-    fn test_existing_workflow_json_compatibility() {
-        let p = Path::new("../last_session_workflow.json");
-        if p.exists() {
-            let wf = Workflow::load_from_file(p).expect("load existing last_session_workflow.json");
-            assert!(!wf.actions.is_empty());
-        }
+    fn test_sample_workflow_loads() {
+        assert!(!Workflow::sample().actions.is_empty());
     }
 }
 

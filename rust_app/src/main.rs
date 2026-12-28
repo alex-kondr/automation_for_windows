@@ -7,12 +7,13 @@ mod app;
 mod input_hooks;
 mod memory_arena;
 mod models;
-mod ocr_and_gemini;
+mod ocr;
 mod pdf_monitor;
 mod player;
 mod recorder;
 mod simd_vision;
 mod status_overlay;
+mod storage;
 mod tray;
 mod uia_manager;
 
@@ -37,13 +38,18 @@ fn load_embedded_viewport_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn resolve_project_root_dir() -> PathBuf {
+    // Дані лежать поруч із програмою; під час розробки (запуск із `rust_app`) — у корені репозиторію.
+    let is_root = |dir: &std::path::Path| {
+        ["workflows_memory.json", "last_session_workflow.json", "rust_app/Cargo.toml"]
+            .iter()
+            .any(|marker| dir.join(marker).exists())
+    };
     if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("last_session_workflow.json").exists() || cwd.join("app.py").exists() {
+        if is_root(&cwd) {
             return cwd;
         }
         if let Some(parent) = cwd.parent() {
-            if parent.join("last_session_workflow.json").exists() || parent.join("app.py").exists()
-            {
+            if is_root(parent) {
                 return parent.to_path_buf();
             }
         }

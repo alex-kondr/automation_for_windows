@@ -54,6 +54,7 @@ pub enum OverlayClickEvent {
     StopRecording,
     CheckpointContinue,
     CheckpointSkip,
+    CheckpointUseCoords,
     StopPlayback,
     JumpToPreviousCheckpoint,
     JumpToStep(usize),
@@ -80,6 +81,9 @@ pub struct OverlayData {
     pub is_paused: bool,
     /// Крок чекає на PDF: показуємо кнопку «Далі», щоб продовжити вручну.
     pub is_waiting: bool,
+    /// Крок не вдалося виконати: замість «Далі» показуємо варіанти рішення.
+    pub is_problem: bool,
+    pub can_use_coords: bool,
     pub target_mode_area: bool,
     pub transparency_pct: u8,
     pub hk_cp: String,
@@ -101,6 +105,8 @@ impl Default for OverlayData {
             header_rgb: (56, 189, 248),
             is_paused: false,
             is_waiting: false,
+            is_problem: false,
+            can_use_coords: false,
             target_mode_area: false,
             transparency_pct: 25,
             hk_cp: "F8".to_string(),
@@ -168,6 +174,26 @@ fn encode_wide_truncated(text: &str, max_chars: usize) -> Vec<u16> {
         s.push('…');
         s.encode_utf16().collect()
     }
+}
+
+/// Додає кнопку ліворуч від попередньої та зсуває `x` для наступної.
+fn push_button(
+    st: &mut OverlayInternalState,
+    x: &mut i32,
+    id: u32,
+    width: i32,
+    label: &str,
+    bg_rgb: (u8, u8, u8),
+) {
+    *x -= width;
+    st.buttons.push(OverlayButton {
+        id,
+        rect: (*x, 30, *x + width, 50),
+        label: label.to_string(),
+        bg_rgb,
+        text_rgb: (255, 255, 255),
+    });
+    *x -= 3;
 }
 
 fn rebuild_buttons(st: &mut OverlayInternalState) {
@@ -277,17 +303,12 @@ fn rebuild_buttons(st: &mut OverlayInternalState) {
             });
             x -= 3;
 
-            // Пропустити
-            let skip_w = 58;
-            x -= skip_w;
-            st.buttons.push(OverlayButton {
-                id: 11,
-                rect: (x, btn_y1, x + skip_w, btn_y2),
-                label: "⏩ Проп.".to_string(),
-                bg_rgb: (51, 65, 85),
-                text_rgb: (255, 255, 255),
-            });
-            x -= 3;
+            if st.data.is_problem {
+                push_button(st, &mut x, 11, 58, "⏩ Проп.", (51, 65, 85));
+                if st.data.can_use_coords {
+                    push_button(st, &mut x, 13, 62, "📍 За коорд.", (180, 83, 9));
+                }
+            }
 
             // Далі (F8)
             let cont_w = 58;
@@ -295,7 +316,7 @@ fn rebuild_buttons(st: &mut OverlayInternalState) {
             st.buttons.push(OverlayButton {
                 id: 10,
                 rect: (x, btn_y1, x + cont_w, btn_y2),
-                label: "✅ Далі".to_string(),
+                label: if st.data.is_problem { "🔁 Ще раз" } else { "✅ Далі" }.to_string(),
                 bg_rgb: (16, 185, 129),
                 text_rgb: (255, 255, 255),
             });
@@ -313,16 +334,11 @@ fn rebuild_buttons(st: &mut OverlayInternalState) {
             });
             x -= 2;
 
-            // Попередня дія (повернення до попереднього «Очікування підтвердження»)
-            let back_w = 98;
-            x -= back_w;
-            st.buttons.push(OverlayButton {
-                id: 14,
-                rect: (x, btn_y1, x + back_w, btn_y2),
-                label: "⏪ Попередня дія".to_string(),
-                bg_rgb: (30, 58, 138),
-                text_rgb: (147, 197, 253),
-            });
+            // Попередня дія (повернення до попереднього «Очікування підтвердження»).
+            // Поруч із кнопками вибору для неї немає місця, лишаються F11 і список «▾».
+            if !st.data.is_problem {
+                push_button(st, &mut x, 14, 98, "⏪ Попередня дія", (30, 58, 138));
+            }
         }
         OverlayKind::Playing => {
             let mut x = w - 6;
@@ -525,7 +541,8 @@ unsafe fn paint_overlay(hwnd: HWND) {
     let _ = SetTextColor(mem_dc, rgb(226, 232, 240));
     let det_max_chars = match data.kind {
         OverlayKind::Recording => 22,
-        OverlayKind::Checkpoint => 28,
+        OverlayKind::Checkpoint if data.is_problem => 34,
+        OverlayKind::Checkpoint => 34,
         OverlayKind::Playing if data.is_waiting => 34,
         OverlayKind::Playing => 42,
         OverlayKind::Hidden => 30,
@@ -662,6 +679,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         10 => Some(OverlayClickEvent::CheckpointContinue),
                         11 => Some(OverlayClickEvent::CheckpointSkip),
                         12 | 20 => Some(OverlayClickEvent::StopPlayback),
+                        13 => Some(OverlayClickEvent::CheckpointUseCoords),
                         14 => Some(OverlayClickEvent::JumpToPreviousCheckpoint),
                         _ => None,
                     };

@@ -27,16 +27,18 @@
   - Низькорівневі глобальні хуки `SetWindowsHookExW` (`WH_MOUSE_LL`, `WH_KEYBOARD_LL`) у виділеному потоці Win32 Message Loop.
   - Генерація апаратних подій миші й клавіатури через `SendInput` (незалежно від УКР/ENG розкладки для `Ctrl+P`, `Alt+F4`, `Shift+F10`, `VK_APPS`).
   - Прямий друк PDF через `SumatraPDF.exe` або системний `ShellExecuteW(..., "print", ...)`.
-- **Шар 3 — WinRT OCR + Gemini Vision ([`src/ocr_and_gemini.rs`](src/ocr_and_gemini.rs))**:
+- **Шар 3 — WinRT OCR ([`src/ocr.rs`](src/ocr.rs))**:
   - Системний офлайн-рушій `Windows.Media.Ocr.OcrEngine` (розпізнавання тексту кнопок і списків за 10–25 мс без зовнішніх Python-бібліотек).
-  - Резервний клієнт Gemini Vision REST API зі стисненням JPEG 85% та підтримкою `template_bank`.
 
 ### 4. Очікування PDF ([`src/pdf_monitor.rs`](src/pdf_monitor.rs))
 - Клієнт іменованого каналу «PDF Майстерні» (`\\.\pipe\PdfWorkstationIPC`, JSON Lines). Працює лише під час виконання сценарію, у якому є кроки `wait_pdf_open` / `wait_pdf_closed`.
 - Події читаються в окремому потоці без блокування (`PeekNamedPipe`), команда `GET_OPEN_DOCUMENTS` іде другим з'єднанням. Раз на 5 с і після кожного підключення журнал звіряється зі списком відкритих документів, тому загублена подія не зупиняє сценарій назавжди.
 - `PdfJournal` вирішує, який документ належить кроку. Правила описано в [посібнику](../docs/GUIDE.md#очікування-pdf) і закріплено тестами.
 
-### 5. Гарячі клавіші та raw input
+### 5. Збереження сценаріїв ([`src/storage.rs`](src/storage.rs))
+- Запис іде в тимчасовий файл, який потім замінює попередній. Попередня версія лишається як `.bak`.
+
+### 6. Гарячі клавіші та raw input
 - `winit` підписує процес на raw input, поки його вікно активне, і тоді Windows не викликає `WH_KEYBOARD_LL` цього процесу. `release_raw_input_devices()` скасовує підписку під час запуску. Без цього гарячі клавіші не діють в активному вікні програми.
 
 ---
@@ -66,5 +68,12 @@ cargo build --release --target aarch64-pc-windows-msvc
 ```
 
 Або запустіть готовий скрипт **`start_native.bat`** чи **`build_release.bat`**.
-Усі існуючі файли сценаріїв (`last_session_workflow.json`, `mail_workflow.json`, `mail_template.json`, `hotkeys_settings.json`) у корені репозиторію підтримуються автоматично.
+Під час запуску з `rust_app` програма зберігає сценарії в корені репозиторію. Ці файли внесено в `.gitignore`.
+
+## 📦 Випуск версії
+
+1. Змініть `version` у `Cargo.toml` і закомітьте разом із `Cargo.lock`.
+2. Надішліть тег: `git tag v2.1.0`, потім `git push origin v2.1.0`.
+
+GitHub Actions ([release.yml](../.github/workflows/release.yml)) запустить тести, збере програму та додасть `autoflow_windows.exe` до релізу.
 

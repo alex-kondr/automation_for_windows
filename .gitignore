@@ -1,3 +1,12 @@
-/__pycache__
-.env
+# Збірка
 rust_app/target/
+/autoflow_windows.exe
+__pycache__/
+
+# Робочі сценарії та стан програми: лежать поруч із нею, але в git їм не місце
+/*.json
+/*.json.bak
+/*.json.tmp
+/logs/
+
+.env

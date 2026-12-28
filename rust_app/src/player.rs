@@ -2,7 +2,7 @@
 //! Реалізує 3-шарову гібридну архітектуру:
 //!   1. Шар 1: Windows UI Automation COM (`UIAManager`)
 //!   2. Шар 2: Клавіатурна навігація та `SendInput`
-//!   3. Шар 3: Комп'ютерний зір (`SIMD Multi-scale Canny` -> `WinRT OCR` -> `Gemini Vision`)
+//!   3. Шар 3: Комп'ютерний зір (`SIMD Multi-scale Canny` -> `WinRT OCR`)
 //! Включає автоматичний журнал збоїв `logs/execution.log` зі збереженням скріншотів `logs/errors/error_*.png`.
 
 use crate::input_hooks::{
@@ -11,12 +11,11 @@ use crate::input_hooks::{
 };
 use crate::models::{
     get_key_display_name, DetectedFile, Workflow, WorkflowAction, ACTION_WAIT_PDF_OPEN,
+    MAX_DELAY_SEC,
 };
-use crate::ocr_and_gemini::{
-    detect_files_with_priority, find_element_on_screen_hybrid, is_gemini_available,
-};
+use crate::ocr::{detect_files_with_priority, find_element_on_screen_hybrid};
 use crate::pdf_monitor::PdfMonitor;
-use crate::simd_vision::VisionMatcher;
+use crate::simd_vision::{is_own_window_at, VisionMatcher};
 use crate::uia_manager::UIAManager;
 use chrono::Local;
 use parking_lot::{Condvar, Mutex};
@@ -26,7 +25,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Скільки ще шукати елемент, перш ніж питати людину: вікно могло не встигнути з'явитися.
+const ELEMENT_SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Чому крок не вдалося виконати.
+#[derive(Debug, Clone)]
+pub struct StepProblem {
+    pub title: String,
+    pub message: String,
+    /// Чи можна запропонувати клік за записаними координатами.
+    pub can_use_coords: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum PlayerUiEvent {
@@ -42,6 +53,8 @@ pub enum PlayerUiEvent {
     VisionStatus(String),
     CheckpointRequest {
         action: WorkflowAction,
+        /// `None` — звичайна точка перевірки.
+        problem: Option<StepProblem>,
         step_idx: usize,
         total_steps: usize,
         cycle: usize,
@@ -212,16 +225,13 @@ impl ActionPlayer {
                         ),
                         ..Default::default()
                     };
-                    if !wait_for_checkpoint(
-                        &sync,
-                        &abort_req,
-                        &ui_tx,
-                        &pause_act,
-                        0,
-                        workflow.actions.len(),
+                    let pos = StepPosition {
+                        step_idx: 0,
+                        total_steps: workflow.actions.len(),
                         cycle,
                         total_cycles,
-                    ) {
+                    };
+                    if ask_user(&sync, &abort_req, &ui_tx, &pause_act, None, pos).is_none() {
                         break 'cycle_loop;
                     }
                 }
@@ -243,6 +253,12 @@ impl ActionPlayer {
                     }
 
                     let action = &actions[idx];
+                    let pos = StepPosition {
+                        step_idx: idx,
+                        total_steps,
+                        cycle,
+                        total_cycles,
+                    };
                     let _ = ui_tx.send(PlayerUiEvent::StepChanged {
                         step_idx: idx,
                         total_steps,
@@ -251,16 +267,7 @@ impl ActionPlayer {
 
                     if action.action_type == "checkpoint" {
                         pdf_journal(|j| j.end_block());
-                        if !wait_for_checkpoint(
-                            &sync,
-                            &abort_req,
-                            &ui_tx,
-                            action,
-                            idx,
-                            total_steps,
-                            cycle,
-                            total_cycles,
-                        ) {
+                        if ask_user(&sync, &abort_req, &ui_tx, action, None, pos).is_none() {
                             abort_req.store(true, Ordering::SeqCst);
                             break 'cycle_loop;
                         }
@@ -278,6 +285,7 @@ impl ActionPlayer {
                             &abort_req,
                             &sync,
                             &ui_tx,
+                            pos,
                         ) {
                             save_error_log_and_screenshot(&err, cycle, total_cycles, idx, action);
                             success = false;
@@ -315,31 +323,36 @@ impl ActionPlayer {
     }
 }
 
-fn wait_for_checkpoint(
-    sync: &Arc<PlayerSyncState>,
-    abort_req: &Arc<AtomicBool>,
-    ui_tx: &Sender<PlayerUiEvent>,
-    action: &WorkflowAction,
+/// Де саме зараз сценарій: для повідомлень людині та журналу.
+#[derive(Clone, Copy)]
+struct StepPosition {
     step_idx: usize,
     total_steps: usize,
     cycle: usize,
     total_cycles: usize,
-) -> bool {
+}
+
+/// Зупиняє сценарій і чекає на рішення людини. `None` — виконання перервано.
+fn ask_user(
+    sync: &Arc<PlayerSyncState>,
+    abort_req: &Arc<AtomicBool>,
+    ui_tx: &Sender<PlayerUiEvent>,
+    action: &WorkflowAction,
+    problem: Option<StepProblem>,
+    pos: StepPosition,
+) -> Option<String> {
     play_beep(659, 180);
     thread::sleep(Duration::from_millis(40));
     play_beep(880, 220);
 
-    {
-        let mut guard = sync.checkpoint_response.lock();
-        *guard = None;
-    }
-
+    *sync.checkpoint_response.lock() = None;
     let _ = ui_tx.send(PlayerUiEvent::CheckpointRequest {
         action: action.clone(),
-        step_idx,
-        total_steps,
-        cycle,
-        total_cycles,
+        problem,
+        step_idx: pos.step_idx,
+        total_steps: pos.total_steps,
+        cycle: pos.cycle,
+        total_cycles: pos.total_cycles,
     });
 
     let mut guard = sync.checkpoint_response.lock();
@@ -347,12 +360,35 @@ fn wait_for_checkpoint(
         sync.checkpoint_cvar
             .wait_for(&mut guard, Duration::from_millis(100));
     }
-
     if abort_req.load(Ordering::SeqCst) {
-        return false;
+        return None;
     }
+    guard.take().filter(|response| response != "abort")
+}
 
-    !matches!(guard.as_deref(), Some("abort"))
+enum ProblemDecision {
+    Retry,
+    UseCoordinates,
+    /// Пропустити крок: людина виконала його сама, перейшла до іншого кроку або зупинила сценарій.
+    Leave,
+}
+
+/// Крок не вдалося виконати: записує це в журнал і питає людину, що робити.
+fn ask_about_problem(
+    sync: &Arc<PlayerSyncState>,
+    abort_req: &Arc<AtomicBool>,
+    ui_tx: &Sender<PlayerUiEvent>,
+    action: &WorkflowAction,
+    problem: StepProblem,
+    pos: StepPosition,
+) -> ProblemDecision {
+    let details = format!("{}: {}", problem.title, problem.message);
+    save_error_log_and_screenshot(&details, pos.cycle, pos.total_cycles, pos.step_idx, action);
+    match ask_user(sync, abort_req, ui_tx, action, Some(problem), pos).as_deref() {
+        Some("continue") => ProblemDecision::Retry,
+        Some("coords") => ProblemDecision::UseCoordinates,
+        _ => ProblemDecision::Leave,
+    }
 }
 
 /// Крок «Очікувати відкриття» / «Очікувати закриття». Часом не обмежений: людина може працювати
@@ -401,7 +437,7 @@ fn wait_for_pdf(
         let status = monitor.with_journal(|journal| {
             if waits_open {
                 if let Some(problem) = journal.open_problem() {
-                    return format!("⚠️ {}. Відкрийте документ ще раз", problem);
+                    return format!("⚠ {}. Відкрийте документ ще раз", problem);
                 }
             }
             match (waits_open, journal.is_connected(), journal.awaited_name()) {
@@ -428,17 +464,15 @@ fn wait_for_pdf(
     Ok(())
 }
 
+/// Шукає елемент кроку. `None` — шукали, але не знайшли.
+/// Якщо крок записано без ознак елемента, він і має клікати за координатами.
 fn resolve_click_coordinates(
     action: &WorkflowAction,
     workflow: &Workflow,
     ui_tx: &Sender<PlayerUiEvent>,
-) -> (i32, i32) {
+) -> Option<(i32, i32)> {
     let target_x = action.x.unwrap_or(0);
     let target_y = action.y.unwrap_or(0);
-
-    if action.action_type == "area_click" || action.target_type == "area" {
-        return (target_x, target_y);
-    }
 
     let elem_text = action.elem_text_or_uia();
     let uia_name = action.uia_name.as_deref().unwrap_or("").trim();
@@ -446,8 +480,8 @@ fn resolve_click_coordinates(
     let uia_ct = action.uia_control_type.as_deref().unwrap_or("").trim();
     let uia_win = action.uia_window.as_deref().unwrap_or("").trim();
 
-    let has_uia_locator =
-        !uia_name.is_empty() || !uia_aid.is_empty() || !uia_ct.is_empty() || !elem_text.is_empty();
+    // Самого типу елемента («Button») для пошуку замало: потрібна назва або ідентифікатор.
+    let has_uia_locator = !uia_name.is_empty() || !uia_aid.is_empty() || !elem_text.is_empty();
 
     // === ШАР 1: Windows UI Automation ===
     if has_uia_locator {
@@ -475,16 +509,18 @@ fn resolve_click_coordinates(
             uia_aid,
             Some(target_x),
             Some(target_y),
-        ) {
+        )
+        .filter(|&(x, y)| !is_own_window_at(x, y))
+        {
             let _ = ui_tx.send(PlayerUiEvent::VisionStatus(format!(
                 "✅ UIA знайшов \"{}\" на ({}, {})",
                 lbl, ux, uy
             )));
-            return (ux, uy);
+            return Some((ux, uy));
         }
     }
 
-    // === ШАР 3: Комп'ютерний зір (SIMD Multi-scale Canny -> WinRT OCR -> Gemini Vision) ===
+    // === ШАР 3: Комп'ютерний зір (SIMD Multi-scale Canny -> WinRT OCR) ===
     let tmpl_b64 = action.template_b64.as_deref().unwrap_or("");
     let use_vision = workflow.use_smart_vision
         && action.use_vision
@@ -498,14 +534,14 @@ fn resolve_click_coordinates(
         let offset_y = action
             .template_offset_y
             .unwrap_or_else(|| action.template_height.unwrap_or(0) / 2);
-        let hint = action.comment.as_deref().unwrap_or("");
 
         let _ = ui_tx.send(PlayerUiEvent::VisionStatus(format!(
             "🔍 Комп'ютерний зір: пошук \"{}\" (SIMD Canny / WinRT OCR)...",
             elem_text
         )));
 
-        if let Some(screen) = VisionMatcher::capture_screen_image() {
+        if let Some(mut screen) = VisionMatcher::capture_screen_image() {
+            screen.mask_own_windows();
             if let Some((ax, ay, score)) = find_element_on_screen_hybrid(
                 tmpl_b64,
                 target_x,
@@ -516,10 +552,7 @@ fn resolve_click_coordinates(
                 500,
                 &screen,
                 &action.template_bank,
-                hint,
                 &elem_text,
-                &action.target_type,
-                is_gemini_available(),
             ) {
                 let pct = (score * 100.0).round() as i32;
                 if ax != target_x || ay != target_y {
@@ -533,17 +566,17 @@ fn resolve_click_coordinates(
                         ax, ay, pct
                     )));
                 }
-                return (ax, ay);
+                return Some((ax, ay));
             }
         }
-
-        let _ = ui_tx.send(PlayerUiEvent::VisionStatus(format!(
-            "⚠️ Елемент не знайдено зором, використовуються базові ({}, {})",
-            target_x, target_y
-        )));
     }
 
-    (target_x, target_y)
+    (!has_uia_locator && !use_vision).then_some((target_x, target_y))
+}
+
+fn step_delay(delay_before: f64, speed_factor: f64) -> Duration {
+    let seconds = delay_before.clamp(0.05, MAX_DELAY_SEC) / speed_factor;
+    Duration::from_secs_f64(seconds.max(0.03))
 }
 
 fn execute_single_action(
@@ -553,19 +586,20 @@ fn execute_single_action(
     abort_req: &Arc<AtomicBool>,
     sync: &Arc<PlayerSyncState>,
     ui_tx: &Sender<PlayerUiEvent>,
+    pos: StepPosition,
 ) -> Result<(), String> {
-    let delay = ((action.delay_before.max(0.05)) / speed_factor).clamp(0.03, 15.0);
-    let mut elapsed = 0.0;
-    while elapsed < delay {
-        if abort_req.load(Ordering::SeqCst) || sync.jump_to_step_idx.lock().is_some() {
-            return Ok(());
-        }
-        let chunk = (delay - elapsed).min(0.04);
-        thread::sleep(Duration::from_secs_f64(chunk));
-        elapsed += chunk;
-    }
+    let interrupted =
+        || abort_req.load(Ordering::SeqCst) || sync.jump_to_step_idx.lock().is_some();
 
-    if abort_req.load(Ordering::SeqCst) || sync.jump_to_step_idx.lock().is_some() {
+    let deadline = Instant::now() + step_delay(action.delay_before, speed_factor);
+    while !interrupted() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(left.min(Duration::from_millis(40)));
+    }
+    if interrupted() {
         return Ok(());
     }
 
@@ -580,10 +614,22 @@ fn execute_single_action(
         let printer = action.printer_name.as_deref().unwrap_or("");
         let settings = action.print_settings.as_deref().unwrap_or("");
         let _ = ui_tx.send(PlayerUiEvent::VisionStatus(format!(
-            "🖨️ Прямий друк: '{}'...",
+            "🖨 Прямий друк: '{}'...",
             path
         )));
-        let _ = execute_direct_print(path, printer, settings);
+        while let Err(reason) = execute_direct_print(path, printer, settings) {
+            let problem = StepProblem {
+                title: "Не вдалося надрукувати".to_string(),
+                message: reason,
+                can_use_coords: false,
+            };
+            if !matches!(
+                ask_about_problem(sync, abort_req, ui_tx, action, problem, pos),
+                ProblemDecision::Retry
+            ) {
+                break;
+            }
+        }
         return Ok(());
     }
 
@@ -673,7 +719,7 @@ fn execute_single_action(
         action.action_type.as_str(),
         "click" | "double_click" | "right_click" | "area_click" | "menu_click"
     ) {
-        if action.action_type == "area_click" || action.target_type == "area" {
+        if action.is_area_click() {
             let (cx, cy) = if let Some((x1, y1, x2, y2)) = action.area_rect_1 {
                 ((x1 + x2) / 2, (y1 + y2) / 2)
             } else {
@@ -701,7 +747,7 @@ fn execute_single_action(
             };
             let (cur_x, cur_y) = get_cursor_pos();
             let _ = ui_tx.send(PlayerUiEvent::VisionStatus(format!(
-                "🖱️ Меню: правий клік без руху курсора в поточній точці ({}, {})",
+                "🖱 Меню: правий клік без руху курсора в поточній точці ({}, {})",
                 cur_x, cur_y
             )));
             mouse_click_in_place(press_btn);
@@ -709,10 +755,39 @@ fn execute_single_action(
             return Ok(());
         }
 
-        let (click_x, click_y) = resolve_click_coordinates(action, workflow, ui_tx);
+        let mut search_until = Instant::now() + ELEMENT_SEARCH_TIMEOUT;
+        let (click_x, click_y) = loop {
+            if interrupted() {
+                return Ok(());
+            }
+            if let Some(point) = resolve_click_coordinates(action, workflow, ui_tx) {
+                break point;
+            }
+            if Instant::now() < search_until {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let label = action.elem_text_or_uia();
+            let problem = StepProblem {
+                title: "Елемент не знайдено".to_string(),
+                message: if label.is_empty() {
+                    "немає на екрані елемента зі знімка".to_string()
+                } else {
+                    format!("немає на екрані «{}»", label)
+                },
+                can_use_coords: action.x.is_some() && action.y.is_some(),
+            };
+            match ask_about_problem(sync, abort_req, ui_tx, action, problem, pos) {
+                ProblemDecision::Retry => search_until = Instant::now() + ELEMENT_SEARCH_TIMEOUT,
+                ProblemDecision::UseCoordinates => {
+                    break (action.x.unwrap_or(0), action.y.unwrap_or(0))
+                }
+                ProblemDecision::Leave => return Ok(()),
+            }
+        };
         if click_x <= 5 && click_y <= 5 {
             let _ = ui_tx.send(PlayerUiEvent::VisionStatus(format!(
-                "⚠️ Пропуск кліку: координати ({}, {}) у верхньому куті екрана (Fail-Safe)",
+                "⚠ Пропуск кліку: координати ({}, {}) у верхньому куті екрана (Fail-Safe)",
                 click_x, click_y
             )));
             return Ok(());
@@ -737,7 +812,7 @@ fn execute_single_action(
             String::new()
         };
         let _ = ui_tx.send(PlayerUiEvent::VisionStatus(format!(
-            "⌨️ Натискання клавіші: {}{}",
+            "⌨ Натискання клавіші: {}{}",
             get_key_display_name(Some(key_str)),
             cnt_info
         )));
@@ -799,3 +874,20 @@ fn save_error_log_and_screenshot(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_delay_is_not_cut() {
+        assert_eq!(step_delay(40.0, 1.0), Duration::from_secs(40));
+        assert_eq!(step_delay(60.0, 0.8), Duration::from_secs(75));
+        assert_eq!(step_delay(0.0, 1.0), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn failed_print_is_reported() {
+        let missing = execute_direct_print(r"C:\немає\такого.pdf", "", "");
+        assert!(missing.unwrap_err().contains("не знайдено"));
+    }
+}

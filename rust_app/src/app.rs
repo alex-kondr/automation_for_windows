@@ -8,13 +8,12 @@ use crate::input_hooks::{
 };
 use crate::models::{
     get_key_display_name, DetectedFile, HotkeysConfig, Workflow, WorkflowAction,
-    WorkflowMemoryStore, ACTION_WAIT_PDF_CLOSED, ACTION_WAIT_PDF_OPEN, HOTKEY_DEFINITIONS,
+    WorkflowMemoryStore, AUTO_COMMENTS, ACTION_WAIT_PDF_CLOSED, ACTION_WAIT_PDF_OPEN, HOTKEY_DEFINITIONS,
+    MAX_DELAY_SEC,
 };
-use crate::ocr_and_gemini::{
-    extract_element_text_from_crop, get_gemini_api_key, is_gemini_available, set_gemini_api_key,
-};
+use crate::ocr::extract_element_text_from_crop;
 use crate::pdf_monitor::{resolve_pipe_name, DEFAULT_PIPE_NAME};
-use crate::player::{ActionPlayer, PlayerUiEvent};
+use crate::player::{ActionPlayer, PlayerUiEvent, StepProblem};
 use crate::recorder::ActionRecorder;
 use crate::simd_vision::VisionMatcher;
 use crate::status_overlay::{OverlayClickEvent, OverlayData, OverlayKind, TopmostStatusOverlay};
@@ -77,10 +76,29 @@ pub enum ActiveModal {
 
 pub struct CheckpointState {
     pub action: WorkflowAction,
+    /// Крок не вдалося виконати, і сценарій питає, що робити. `None` — звичайна точка перевірки.
+    pub problem: Option<StepProblem>,
     pub step_idx: usize,
     pub total_steps: usize,
     pub cycle: usize,
     pub total_cycles: usize,
+}
+
+impl CheckpointState {
+    /// Заголовок і текст: опис проблеми або повідомлення точки перевірки.
+    fn texts(&self) -> (String, String) {
+        if let Some(problem) = &self.problem {
+            return (problem.title.clone(), problem.message.clone());
+        }
+        let text = |value: &Option<String>, default: &str| {
+            let value = value.as_deref().unwrap_or("").trim();
+            if value.is_empty() { default } else { value }.to_string()
+        };
+        (
+            text(&self.action.title, "Точка перевірки"),
+            text(&self.action.message, "Перевірте дані та підтвердіть продовження."),
+        )
+    }
 }
 
 pub struct FileMenuState {
@@ -105,9 +123,6 @@ pub struct AutoFlowApp {
     pub speed_index: usize,
     pub pause_between_cycles: bool,
     pub smart_vision_enabled: bool,
-
-    pub show_gemini_bar: bool,
-    pub gemini_key_input: String,
 
     pub selected_row: Option<usize>,
     pub running_row: Option<usize>,
@@ -134,10 +149,10 @@ pub struct AutoFlowApp {
 const ACTION_TYPE_LABELS: &[&str] = &[
     "🔲 Вибір області (клік / фокус)",
     "🔘 Клік по елементу (кнопка / пункт меню)",
-    "🖱️ Меню (правий клік без руху курсора)",
+    "🖱 Меню (правий клік без руху курсора)",
     "📋 Клавіша 'Меню' (контекстне меню з клавіатури)",
-    "⌨️ Клавіша клавіатури (стрілки ↑↓←→, Enter, Ctrl+P, Alt+F4)",
-    "🖨️ Друк документу (Ctrl+P)",
+    "⌨ Клавіша клавіатури (стрілки ↑↓←→, Enter, Ctrl+P, Alt+F4)",
+    "🖨 Друк документу (Ctrl+P)",
     "❌ Закрити вікно (Alt+F4)",
     "📁 Вибір документу (2 області пошуку)",
     "🛑 Очікування підтвердження",
@@ -158,6 +173,7 @@ const SPEED_LABELS: &[(&str, f64)] = &[
 impl AutoFlowApp {
     pub fn new(cc: &eframe::CreationContext<'_>, base_dir: PathBuf) -> Self {
         Self::configure_dark_theme(&cc.egui_ctx);
+        Self::add_symbol_fonts(&cc.egui_ctx);
 
         let hk_path = base_dir.join("hotkeys_settings.json");
         let hk_config = HotkeysConfig::load_or_default(&hk_path.to_string_lossy());
@@ -204,8 +220,6 @@ impl AutoFlowApp {
             speed_index: 0,
             pause_between_cycles: true,
             smart_vision_enabled: true,
-            show_gemini_bar: false,
-            gemini_key_input: String::new(),
             selected_row: None,
             running_row: None,
             status_badge_text: "🟢 Готовий".to_string(),
@@ -225,7 +239,9 @@ impl AutoFlowApp {
             overlay_rx,
         };
 
-        app.load_env_gemini_key();
+        if let Some(notice) = app.memory_store.notice.take() {
+            app.progress_text = notice;
+        }
         app
     }
 
@@ -242,34 +258,23 @@ impl AutoFlowApp {
         ctx.set_visuals(visuals);
     }
 
-    fn load_env_gemini_key(&mut self) {
-        let env_path = self.base_dir.join(".env");
-        if let Ok(content) = fs::read_to_string(&env_path) {
-            for line in content.lines() {
-                let l = line.trim();
-                if let Some(rest) = l.strip_prefix("GEMINI_API_KEY=") {
-                    let key = rest.trim().trim_matches('"').trim_matches('\'');
-                    if !key.is_empty() {
-                        set_gemini_api_key(key);
-                        self.gemini_key_input = key.to_string();
-                    }
-                }
+    /// Вбудовані шрифти egui не мають частини значків (🖨 🗂 🛑 ▾ ↑), і замість них видно квадратики.
+    /// Додаємо системні шрифти Windows як запасні: спершу символи, потім емодзі.
+    fn add_symbol_fonts(ctx: &egui::Context) {
+        let dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let mut fonts = egui::FontDefinitions::default();
+        for file in ["seguisym.ttf", "seguiemj.ttf"] {
+            let Ok(bytes) = fs::read(PathBuf::from(&dir).join("Fonts").join(file)) else {
+                continue;
+            };
+            fonts
+                .font_data
+                .insert(file.to_string(), egui::FontData::from_owned(bytes));
+            for family in fonts.families.values_mut() {
+                family.push(file.to_string());
             }
-        } else if is_gemini_available() {
-            self.gemini_key_input = get_gemini_api_key();
         }
-    }
-
-    fn save_env_gemini_key(&mut self) {
-        let key = self.gemini_key_input.trim().to_string();
-        set_gemini_api_key(&key);
-        let env_path = self.base_dir.join(".env");
-        let _ = fs::write(env_path, format!("GEMINI_API_KEY={}\n", key));
-        self.progress_text = if key.is_empty() {
-            "Ключ Gemini Vision API очищено.".to_string()
-        } else {
-            "✅ Ключ Gemini Vision API збережено у .env!".to_string()
-        };
+        ctx.set_fonts(fonts);
     }
 
     pub fn autosave_workflow(&mut self) {
@@ -348,20 +353,10 @@ impl AutoFlowApp {
     }
 
     fn load_example_template(&mut self) {
-        let p = self.base_dir.join("mail_template.json");
-        if p.exists() {
-            if let Ok(wf) = Workflow::load_from_file(&p) {
-                self.workflow = wf;
-                self.selected_row = None;
-                self.autosave_workflow();
-                self.progress_text = "📄 Завантажено зразок сценарію (Пошта + 2 PDF)".to_string();
-                return;
-            }
-        }
-        self.workflow = Workflow::default();
-        self.workflow.add_start_sequence(500, 500, true);
+        self.workflow = Workflow::sample();
+        self.selected_row = None;
         self.autosave_workflow();
-        self.progress_text = "✨ Створено базовий шаблон сценарію.".to_string();
+        self.progress_text = "📄 Завантажено зразок сценарію (Пошта + 2 PDF)".to_string();
     }
 
     // ========================================================================
@@ -452,7 +447,7 @@ impl AutoFlowApp {
         self.status_badge_color = Color32::from_rgb(30, 58, 138);
 
         if recorded.is_empty() {
-            self.progress_text = "⚠️ Запис завершено (не записано жодної дії).".to_string();
+            self.progress_text = "⚠ Запис завершено (не записано жодної дії).".to_string();
             return;
         }
 
@@ -577,7 +572,7 @@ impl AutoFlowApp {
             return;
         }
         if self.workflow.actions.is_empty() {
-            self.progress_text = "⚠️ Список дій порожній. Спочатку запишіть або відкрийте сценарій.".to_string();
+            self.progress_text = "⚠ Список дій порожній. Спочатку запишіть або відкрийте сценарій.".to_string();
             return;
         }
 
@@ -594,7 +589,7 @@ impl AutoFlowApp {
             .unwrap_or(1.0);
 
         self.workflow.use_smart_vision = self.smart_vision_enabled;
-        self.status_badge_text = "▶️ ВИКОНАННЯ".to_string();
+        self.status_badge_text = "▶ ВИКОНАННЯ".to_string();
         self.status_badge_color = Color32::from_rgb(5, 150, 105);
         self.progress_fraction = 0.0;
 
@@ -769,19 +764,19 @@ impl AutoFlowApp {
                     self.running_row = Some(step_idx);
                     self.progress_fraction =
                         ((step_idx + 1) as f32) / (total_steps.max(1) as f32);
-                    let desc = action.comment.as_deref().unwrap_or(&action.action_type);
-                    self.progress_text = format!(
-                        "▶️ Крок {}/{}: {}",
-                        step_idx + 1,
-                        total_steps,
-                        desc
-                    );
+                    let comment = action.own_comment();
+                    self.progress_text = if comment.is_empty() {
+                        format!("▶ Крок {}", action.short_menu_label(step_idx + 1))
+                    } else {
+                        format!("▶ Крок {}/{}: {}", step_idx + 1, total_steps, comment)
+                    };
                 }
                 PlayerUiEvent::VisionStatus(msg) => {
                     self.progress_text = msg;
                 }
                 PlayerUiEvent::CheckpointRequest {
                     action,
+                    problem,
                     step_idx,
                     total_steps,
                     cycle,
@@ -789,6 +784,7 @@ impl AutoFlowApp {
                 } => {
                     self.active_checkpoint = Some(CheckpointState {
                         action,
+                        problem,
                         step_idx,
                         total_steps,
                         cycle,
@@ -896,6 +892,10 @@ impl AutoFlowApp {
                     self.active_checkpoint = None;
                     self.player.resume_from_checkpoint("skip");
                 }
+                OverlayClickEvent::CheckpointUseCoords => {
+                    self.active_checkpoint = None;
+                    self.player.resume_from_checkpoint("coords");
+                }
                 OverlayClickEvent::StopPlayback => {
                     if self.active_checkpoint.is_some() {
                         self.active_checkpoint = None;
@@ -983,6 +983,8 @@ impl AutoFlowApp {
                 header_rgb,
                 is_paused: self.recorder.is_paused,
                 is_waiting: false,
+                is_problem: false,
+                can_use_coords: false,
                 target_mode_area: self.recorder.current_target_type == "area",
                 transparency_pct,
                 hk_cp,
@@ -993,17 +995,18 @@ impl AutoFlowApp {
                 step_history: Vec::new(),
             });
         } else if let Some(ref cp) = self.active_checkpoint {
-            let title = cp.action.title.as_deref().unwrap_or("Точка перевірки");
-            let msg = cp
-                .action
-                .message
-                .as_deref()
-                .unwrap_or("Перевірте дані на екрані та підтвердіть продовження.")
-                .replace('\n', " ");
+            let (title, msg) = cp.texts();
+            let msg = msg.replace('\n', " ");
+            let accent = if cp.problem.is_some() {
+                ((239, 68, 68), (248, 113, 113))
+            } else {
+                ((245, 158, 11), (251, 191, 36))
+            };
             TopmostStatusOverlay::update_state(OverlayData {
                 kind: OverlayKind::Checkpoint,
                 header_text: format!(
-                    "⏸️ {}  •  Лист {}/{} • Крок {}/{}",
+                    "{} {}  •  Лист {}/{} • Крок {}/{}",
+                    if cp.problem.is_some() { "⚠" } else { "⏸" },
                     title,
                     cp.cycle,
                     cp.total_cycles,
@@ -1012,13 +1015,18 @@ impl AutoFlowApp {
                 ),
                 detail_text: msg,
                 hotkey_hint: format!(
-                    "[{}] Далі | [{}] Повтор | [{}] Стоп",
-                    hk_cp, hk_repeat, hk_stop
+                    "[{}] {} | [{}] Повтор | [{}] Стоп",
+                    hk_cp,
+                    if cp.problem.is_some() { "Ще раз" } else { "Далі" },
+                    hk_repeat,
+                    hk_stop
                 ),
-                border_rgb: (245, 158, 11),
-                header_rgb: (251, 191, 36),
+                border_rgb: accent.0,
+                header_rgb: accent.1,
                 is_paused: false,
                 is_waiting: false,
+                is_problem: cp.problem.is_some(),
+                can_use_coords: cp.problem.as_ref().is_some_and(|p| p.can_use_coords),
                 target_mode_area: false,
                 transparency_pct,
                 hk_cp,
@@ -1037,7 +1045,7 @@ impl AutoFlowApp {
                 kind: OverlayKind::Playing,
                 header_text: format!(
                     "{}  •  Крок {}/{}",
-                    if waiting_pdf { "⏳ ОЧІКУВАННЯ PDF" } else { "▶️ ВИКОНАННЯ" },
+                    if waiting_pdf { "⏳ ОЧІКУВАННЯ PDF" } else { "▶ ВИКОНАННЯ" },
                     step_num,
                     total
                 ),
@@ -1051,6 +1059,8 @@ impl AutoFlowApp {
                 header_rgb: (52, 211, 153),
                 is_paused: false,
                 is_waiting: waiting_pdf,
+                is_problem: false,
+                can_use_coords: false,
                 target_mode_area: false,
                 transparency_pct,
                 hk_cp,
@@ -1326,9 +1336,6 @@ impl eframe::App for AutoFlowApp {
 
         self.render_top_menubar(ctx);
         self.render_quick_start_bar(ctx);
-        if self.show_gemini_bar {
-            self.render_gemini_bar(ctx);
-        }
         self.render_bottom_status_bar(ctx);
         self.render_central_action_table(ctx);
 
@@ -1549,15 +1556,15 @@ impl AutoFlowApp {
                     });
 
                     // 3. Меню "Виконання"
-                    ui.menu_button("▶️ Виконання ▾", |ui| {
+                    ui.menu_button("▶ Виконання ▾", |ui| {
                         if ui
-                            .button(format!("▶️ Запустити весь сценарій ({})", hk_start))
+                            .button(format!("▶ Запустити весь сценарій ({})", hk_start))
                             .clicked()
                         {
                             ui.close_menu();
                             self.start_playback();
                         }
-                        if ui.button("▶️ Запустити з обраного кроку").clicked() {
+                        if ui.button("▶ Запустити з обраного кроку").clicked() {
                             ui.close_menu();
                             self.start_playback_from_selected();
                         }
@@ -1598,7 +1605,7 @@ impl AutoFlowApp {
                             self.open_action_editor(true, None);
                         }
                         ui.separator();
-                        if ui.button("🖨️ Друк документу (Ctrl+P)").clicked() {
+                        if ui.button("🖨 Друк документу (Ctrl+P)").clicked() {
                             ui.close_menu();
                             self.add_quick_key_action("ctrl+p", "Друк документу (Ctrl+P)");
                         }
@@ -1607,7 +1614,7 @@ impl AutoFlowApp {
                             self.add_quick_key_action("alt+f4", "Закрити вікно (Alt+F4)");
                         }
                         if ui
-                            .button("🖱️ Меню мишею (ПКМ без руху курсора)")
+                            .button("🖱 Меню мишею (ПКМ без руху курсора)")
                             .clicked()
                         {
                             ui.close_menu();
@@ -1696,23 +1703,23 @@ impl AutoFlowApp {
                     });
 
                     // 5. Меню "Правка"
-                    ui.menu_button("✏️ Правка ▾", |ui| {
-                        if ui.button("✏️ Редагувати обраний крок...").clicked() {
+                    ui.menu_button("✏ Правка ▾", |ui| {
+                        if ui.button("✏ Редагувати обраний крок...").clicked() {
                             ui.close_menu();
                             if let Some(sel) = self.selected_row {
                                 self.open_action_editor(false, Some(sel));
                             }
                         }
-                        if ui.button("🗑️ Видалити обраний крок (Del)").clicked() {
+                        if ui.button("🗑 Видалити обраний крок (Del)").clicked() {
                             ui.close_menu();
                             self.delete_selected_action();
                         }
                         ui.separator();
-                        if ui.button("⬆️ Перемістити крок вгору").clicked() {
+                        if ui.button("⬆ Перемістити крок вгору").clicked() {
                             ui.close_menu();
                             self.move_selected_action(-1);
                         }
-                        if ui.button("⬇️ Перемістити крок вниз").clicked() {
+                        if ui.button("⬇ Перемістити крок вниз").clicked() {
                             ui.close_menu();
                             self.move_selected_action(1);
                         }
@@ -1726,9 +1733,9 @@ impl AutoFlowApp {
                     });
 
                     // 6. Меню "Налаштування"
-                    ui.menu_button("⚙️ Налаштування ▾", |ui| {
+                    ui.menu_button("⚙ Налаштування ▾", |ui| {
                         if ui
-                            .button("⌨️ Гарячі клавіші (Налаштування всіх кнопок)...")
+                            .button("⌨ Гарячі клавіші (Налаштування всіх кнопок)...")
                             .clicked()
                         {
                             ui.close_menu();
@@ -1795,14 +1802,6 @@ impl AutoFlowApp {
                                 self.memory_store.save(&self.base_dir);
                             }
                         });
-                        ui.separator();
-                        if ui
-                            .button("🤖 Показати / Сховати панель ключа Gemini API")
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.show_gemini_bar = !self.show_gemini_bar;
-                        }
                     });
 
                     // Праві індикатори статусу
@@ -1824,14 +1823,6 @@ impl AutoFlowApp {
                             RichText::new(format!("📚 {} навч.", self.training_runs))
                                 .color(Color32::from_rgb(167, 139, 250)),
                         );
-
-                        ui.add_space(6.0);
-                        let gem_txt = if is_gemini_available() {
-                            RichText::new("✅ Gemini").color(Color32::from_rgb(52, 211, 153))
-                        } else {
-                            RichText::new("❌ Gemini").color(Color32::from_rgb(248, 113, 113))
-                        };
-                        ui.label(gem_txt);
 
                         ui.add_space(6.0);
                         #[cfg(target_arch = "x86_64")]
@@ -1916,7 +1907,7 @@ impl AutoFlowApp {
 
                     // Вбудована пам'ять сценаріїв у самій програмі
                     ui.label(
-                        RichText::new("🗂️ Сценарій:")
+                        RichText::new("🗂 Сценарій:")
                             .color(Color32::from_rgb(167, 139, 250))
                             .strong(),
                     );
@@ -1949,7 +1940,7 @@ impl AutoFlowApp {
                         self.selected_row = None;
                         self.autosave_workflow();
                         self.progress_text = format!(
-                            "🗂️ Перемкнуто на сценарій з пам'яті: «{}» ({} кроків)",
+                            "🗂 Перемкнуто на сценарій з пам'яті: «{}» ({} кроків)",
                             self.workflow.name,
                             self.workflow.actions.len()
                         );
@@ -1970,7 +1961,7 @@ impl AutoFlowApp {
                     }
                     if self.memory_store.presets.len() > 1
                         && ui
-                            .small_button("🗑️")
+                            .small_button("🗑")
                             .on_hover_text("Видалити поточний сценарій з пам'яті програми")
                             .clicked()
                     {
@@ -1979,7 +1970,7 @@ impl AutoFlowApp {
                         self.selected_row = None;
                         self.autosave_workflow();
                         self.progress_text =
-                            format!("🗑️ Видалено «{}» з пам'яті програми", deleted_name);
+                            format!("🗑 Видалено «{}» з пам'яті програми", deleted_name);
                     }
 
                     ui.separator();
@@ -2032,42 +2023,6 @@ impl AutoFlowApp {
             });
     }
 
-    fn render_gemini_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("gemini_api_bar")
-            .frame(
-                egui::Frame::default()
-                    .fill(Color32::from_rgb(30, 27, 75))
-                    .inner_margin(egui::Margin::symmetric(10.0, 5.0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("🤖 Gemini Vision API:")
-                            .color(Color32::from_rgb(167, 139, 250))
-                            .strong(),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.gemini_key_input)
-                            .password(true)
-                            .hint_text("AIza... (Google AI Studio API Key)")
-                            .desired_width(300.0),
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("✔ Зберегти").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(79, 70, 229)),
-                        )
-                        .clicked()
-                    {
-                        self.save_env_gemini_key();
-                    }
-                    if ui.button("✖ Сховати").clicked() {
-                        self.show_gemini_bar = false;
-                    }
-                });
-            });
-    }
-
     fn render_bottom_status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("bottom_status_bar")
             .frame(
@@ -2079,6 +2034,13 @@ impl AutoFlowApp {
                 ui.label(
                     RichText::new(&self.progress_text).color(Color32::from_rgb(148, 163, 184)),
                 );
+                if let Some(error) = &self.memory_store.save_error {
+                    ui.label(
+                        RichText::new(format!("❌ Сценарії не збережено на диск: {}", error))
+                            .color(Color32::from_rgb(248, 113, 113))
+                            .strong(),
+                    );
+                }
                 ui.add_space(3.0);
                 ui.add(
                     egui::ProgressBar::new(self.progress_fraction)
@@ -2288,6 +2250,7 @@ impl AutoFlowApp {
                                                 if ui.small_button("+").clicked() {
                                                     let act = &mut self.workflow.actions[idx];
                                                     act.delay_before = ((act.delay_before + 0.05)
+                                                        .min(MAX_DELAY_SEC)
                                                         * 100.0)
                                                         .round()
                                                         / 100.0;
@@ -2299,7 +2262,7 @@ impl AutoFlowApp {
                                                     .add(
                                                         egui::DragValue::new(&mut d_val)
                                                             .speed(0.01)
-                                                            .range(0.0..=60.0)
+                                                            .range(0.0..=MAX_DELAY_SEC)
                                                             .fixed_decimals(2),
                                                     )
                                                     .changed()
@@ -2372,7 +2335,7 @@ impl AutoFlowApp {
                                 self.selected_row = Some(idx);
                                 if ui
                                     .button(format!(
-                                        "▶️ Запустити з кроку №{} (до кінця)",
+                                        "▶ Запустити з кроку №{} (до кінця)",
                                         idx + 1
                                     ))
                                     .clicked()
@@ -2412,20 +2375,20 @@ impl AutoFlowApp {
                                     ctx_append_after = Some(idx);
                                 }
                                 ui.separator();
-                                if ui.button("✏️ Редагувати крок...").clicked() {
+                                if ui.button("✏ Редагувати крок...").clicked() {
                                     ui.close_menu();
                                     open_editor_for = Some(idx);
                                 }
-                                if ui.button("⬆️ Перемістити вгору").clicked() {
+                                if ui.button("⬆ Перемістити вгору").clicked() {
                                     ui.close_menu();
                                     ctx_move = Some((idx, -1));
                                 }
-                                if ui.button("⬇️ Перемістити вниз").clicked() {
+                                if ui.button("⬇ Перемістити вниз").clicked() {
                                     ui.close_menu();
                                     ctx_move = Some((idx, 1));
                                 }
                                 ui.separator();
-                                if ui.button("🗑️ Видалити крок").clicked() {
+                                if ui.button("🗑 Видалити крок").clicked() {
                                     ui.close_menu();
                                     ctx_delete = Some(idx);
                                 }
@@ -2511,9 +2474,45 @@ impl AutoFlowApp {
                     Color32::from_rgb(30, 41, 59),
                     Color32::from_rgb(167, 139, 250),
                 )
-            } else if action.action_type == "area_click"
-                || (action.target_type == "area" && !action.scroll_to_bottom)
-            {
+            } else if action.action_type == "key_press" {
+                is_key_row = true;
+                let k_low = action.key.as_deref().unwrap_or("").to_lowercase();
+                let k_cnt = action.key_press_count.max(1);
+                let (t_str, fg) = match k_low.as_str() {
+                    "ctrl+p" => ("🖨 Друк (Ctrl+P)", Color32::from_rgb(52, 211, 153)),
+                    "alt+f4" => ("❌ Закрити (Alt+F4)", Color32::from_rgb(253, 230, 138)),
+                    "menu" | "apps" | "context_menu" | "shift+f10" => {
+                        ("📋 Клавіша 'Меню'", Color32::from_rgb(252, 211, 77))
+                    }
+                    _ => ("⌨ Клавіша", Color32::from_rgb(203, 213, 225)),
+                };
+                let mut desc = get_key_display_name(action.key.as_deref());
+                if k_cnt > 1 {
+                    desc.push_str(&format!("  [×{} натиск.]", k_cnt));
+                }
+                let comment = action.own_comment();
+                // Багато коментарів лише повторюють назву клавіші.
+                let repeats_key = desc.contains(comment)
+                    || comment.contains(get_key_display_name(action.key.as_deref()).as_str());
+                if !comment.is_empty() && !repeats_key {
+                    desc.push_str(&format!("  [{}]", comment));
+                }
+                (
+                    t_str.to_string(),
+                    desc,
+                    format!("×{}", k_cnt),
+                    Color32::from_rgb(30, 41, 59),
+                    fg,
+                )
+            } else if action.action_type == "delay" {
+                (
+                    "⏱ Пауза".to_string(),
+                    action.comment.clone().unwrap_or_default(),
+                    "-".to_string(),
+                    Color32::from_rgb(30, 41, 59),
+                    Color32::from_rgb(203, 213, 225),
+                )
+            } else if action.is_area_click() {
                 let comment_part = action
                     .comment
                     .as_deref()
@@ -2570,7 +2569,7 @@ impl AutoFlowApp {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("типовий принтер");
                 (
-                    "🖨️ Прямий друк".to_string(),
+                    "🖨 Прямий друк".to_string(),
                     format!("Друк \"{}\" ➔ [{}]", p, pr),
                     "Системний".to_string(),
                     Color32::from_rgb(30, 41, 59),
@@ -2582,7 +2581,7 @@ impl AutoFlowApp {
                     && action.button.as_deref() == Some("right"))
             {
                 (
-                    "🖱️ Меню (ПКМ на місці)".to_string(),
+                    "🖱 Меню (ПКМ на місці)".to_string(),
                     "Правий клік миші у поточній точці курсора (без руху)".to_string(),
                     "На місці курсора".to_string(),
                     Color32::from_rgb(30, 41, 59),
@@ -2629,7 +2628,7 @@ impl AutoFlowApp {
                     String::new()
                 };
                 let t_str = if action.action_type == "double_click" {
-                    "🖱️🖱️ Подвійний".to_string()
+                    "🖱🖱 Подвійний".to_string()
                 } else {
                     format!("🔘 Клік{}", text_part)
                 };
@@ -2638,10 +2637,9 @@ impl AutoFlowApp {
                     action.x.unwrap_or(0),
                     action.y.unwrap_or(0)
                 );
-                if let Some(ref c) = action.comment {
-                    if !c.is_empty() {
-                        desc.push_str(&format!("  [{}]", c));
-                    }
+                let comment = action.own_comment();
+                if !comment.is_empty() {
+                    desc.push_str(&format!("  [{}]", comment));
                 }
                 let badge = if !action.uia_name.as_deref().unwrap_or("").is_empty() {
                     format!(
@@ -2665,30 +2663,6 @@ impl AutoFlowApp {
                     badge,
                     Color32::from_rgb(30, 41, 59),
                     Color32::from_rgb(226, 232, 240),
-                )
-            } else if action.action_type.contains("key") {
-                is_key_row = true;
-                let k_low = action.key.as_deref().unwrap_or("").to_lowercase();
-                let k_cnt = action.key_press_count.max(1);
-                let (t_str, fg) = if k_low == "ctrl+p" {
-                    ("🖨️ Друк (Ctrl+P)".to_string(), Color32::from_rgb(52, 211, 153))
-                } else if k_low == "alt+f4" {
-                    ("❌ Закрити (Alt+F4)".to_string(), Color32::from_rgb(253, 230, 138))
-                } else if matches!(k_low.as_str(), "menu" | "apps" | "context_menu" | "shift+f10") {
-                    ("📋 Клавіша 'Меню'".to_string(), Color32::from_rgb(252, 211, 77))
-                } else {
-                    ("⌨️ Клавіша".to_string(), Color32::from_rgb(203, 213, 225))
-                };
-                let mut desc = get_key_display_name(action.key.as_deref());
-                if k_cnt > 1 {
-                    desc.push_str(&format!("  [×{} натиск.]", k_cnt));
-                }
-                (
-                    t_str,
-                    desc,
-                    format!("×{}", k_cnt),
-                    Color32::from_rgb(30, 41, 59),
-                    fg,
                 )
             } else {
                 (
@@ -2724,18 +2698,9 @@ impl AutoFlowApp {
         let hk_cp = self.hk_config.get("checkpoint").to_uppercase();
         let hk_stop = self.hk_config.get("stop_playback").to_uppercase();
         let hk_repeat = self.hk_config.get("repeat_last_action").to_uppercase();
-        let title = cp
-            .action
-            .title
-            .as_deref()
-            .unwrap_or("Точка перевірки")
-            .to_string();
-        let msg = cp
-            .action
-            .message
-            .as_deref()
-            .unwrap_or("Перевірте дані та підтвердіть продовження.")
-            .to_string();
+        let (title, msg) = cp.texts();
+        let is_problem = cp.problem.is_some();
+        let can_use_coords = cp.problem.as_ref().is_some_and(|p| p.can_use_coords);
         let cycle_info = format!(
             "Лист {}/{} • Крок {}/{}",
             cp.cycle,
@@ -2747,7 +2712,7 @@ impl AutoFlowApp {
         let mut user_decision: Option<&str> = None;
         let mut jump_prev_checkpoint = false;
 
-        egui::Window::new("⏸️ Точка перевірки")
+        egui::Window::new(if is_problem { "⚠ Крок не виконано" } else { "⏸ Точка перевірки" })
             .collapsible(false)
             .resizable(false)
             .default_pos(egui::pos2(20.0, 20.0))
@@ -2764,7 +2729,11 @@ impl AutoFlowApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(format!("✅ Далі ({})", hk_cp))
+                                RichText::new(if is_problem {
+                                    format!("🔁 Спробувати ще раз ({})", hk_cp)
+                                } else {
+                                    format!("✅ Далі ({})", hk_cp)
+                                })
                                     .color(Color32::WHITE)
                                     .strong(),
                             )
@@ -2788,7 +2757,20 @@ impl AutoFlowApp {
                     {
                         jump_prev_checkpoint = true;
                     }
-                    if ui.button("⏩ Пропустити").clicked() {
+                    if can_use_coords
+                        && ui
+                            .button("📍 Клікнути за координатами")
+                            .on_hover_text("Клік у точку, записану під час навчання")
+                            .clicked()
+                    {
+                        user_decision = Some("coords");
+                    }
+                    if is_problem
+                        && ui
+                            .button("⏩ Пропустити крок")
+                            .on_hover_text("Перейти до наступного кроку, якщо ви виконали цей самі")
+                            .clicked()
+                    {
                         user_decision = Some("skip");
                     }
                     if ui
@@ -2831,7 +2813,7 @@ impl AutoFlowApp {
             .show(ctx, |ui| {
                 if files.is_empty() {
                     ui.label(
-                        RichText::new("⚠️ Файлів у вказаній зоні не виявлено.")
+                        RichText::new("⚠ Файлів у вказаній зоні не виявлено.")
                             .color(Color32::from_rgb(248, 113, 113)),
                     );
                 } else {
@@ -2887,7 +2869,7 @@ impl AutoFlowApp {
                 let win_title = if *is_new {
                     "➕ Створення нової дії"
                 } else {
-                    "✏️ Налаштування кроку сценарію"
+                    "✏ Налаштування кроку сценарію"
                 };
 
                 egui::Window::new(win_title)
@@ -3058,7 +3040,7 @@ impl AutoFlowApp {
                             ui.add(
                                 egui::DragValue::new(&mut draft.delay_before)
                                     .speed(0.05)
-                                    .range(0.0..=60.0)
+                                    .range(0.0..=MAX_DELAY_SEC)
                                     .fixed_decimals(2),
                             );
                         });
@@ -3129,7 +3111,7 @@ impl AutoFlowApp {
                             ui.add(
                                 egui::DragValue::new(delay_before)
                                     .speed(0.05)
-                                    .range(0.0..=30.0)
+                                    .range(0.0..=MAX_DELAY_SEC)
                                     .fixed_decimals(2),
                             );
                         });
@@ -3268,7 +3250,7 @@ impl AutoFlowApp {
                 let mut save_hk: Option<Vec<(String, String, String)>> = None;
                 let mut reset_hk = false;
 
-                egui::Window::new("⌨️ Налаштування гарячих клавіш")
+                egui::Window::new("⌨ Налаштування гарячих клавіш")
                     .collapsible(false)
                     .resizable(false)
                     .default_width(520.0)
@@ -3282,7 +3264,7 @@ impl AutoFlowApp {
                                         let btn_txt = if *listening_idx == Some(idx) {
                                             "🔴 Натисніть клавішу...".to_string()
                                         } else {
-                                            format!("⌨️ [{}]", key_val.to_uppercase())
+                                            format!("⌨ [{}]", key_val.to_uppercase())
                                         };
                                         if ui.button(btn_txt).clicked() {
                                             *listening_idx = Some(idx);
@@ -3398,7 +3380,7 @@ impl AutoFlowApp {
                 create_empty,
             } => {
                 let mut save_preset_cmd: Option<(String, bool)> = None;
-                egui::Window::new("🗂️ Збереження сценарію в пам'ять програми")
+                egui::Window::new("🗂 Збереження сценарію в пам'ять програми")
                     .collapsible(false)
                     .resizable(false)
                     .default_width(380.0)
@@ -3489,7 +3471,23 @@ impl AutoFlowApp {
         }
     }
 
+    /// Перетворює чернетку на вибраний тип кроку. Викликається при виборі типу і при збереженні,
+    /// тому крок, який уже має цей тип, не змінює: у ньому можуть бути введені людиною значення.
     fn apply_type_preset(type_index: usize, draft: &mut WorkflowAction) {
+        if Self::infer_action_type_index(draft) == type_index {
+            return;
+        }
+        // Ознаки попереднього типу, які інакше змінили б поведінку або підпис нового кроку.
+        draft.target_type = "element".to_string();
+        draft.button = Some("left".to_string());
+        draft.click_at_cursor = false;
+        draft.scroll_to_bottom = false;
+        if type_index != 7 {
+            draft.show_file_menu = false;
+        }
+        if AUTO_COMMENTS.contains(&draft.comment.as_deref().unwrap_or("")) {
+            draft.comment = Some(String::new());
+        }
         match type_index {
             0 => {
                 draft.action_type = "area_click".to_string();
@@ -3544,14 +3542,7 @@ impl AutoFlowApp {
                 } else {
                     ACTION_WAIT_PDF_CLOSED
                 };
-                // Викликається і при виборі типу, і при збереженні: чуже з чернетки прибираємо,
-                // а затримку й коментар, введені для цього самого кроку, лишаємо.
-                let mut fresh = WorkflowAction::pdf_wait(action_type);
-                if draft.action_type == action_type {
-                    fresh.delay_before = draft.delay_before;
-                    fresh.comment = draft.comment.take();
-                }
-                *draft = fresh;
+                *draft = WorkflowAction::pdf_wait(action_type);
             }
             _ => {}
         }
@@ -3584,6 +3575,44 @@ mod tests {
             AutoFlowApp::apply_type_preset(index, &mut draft); // повторно під час збереження
             assert_eq!(draft.delay_before, 2.5);
             assert_eq!(draft.comment.as_deref(), Some("Моя примітка"));
+        }
+    }
+
+    #[test]
+    fn key_step_from_constructor_is_labelled_as_key() {
+        let mut draft = WorkflowAction {
+            action_type: "area_click".to_string(),
+            target_type: "area".to_string(),
+            comment: Some("Клік по області списку".to_string()),
+            ..Default::default()
+        };
+        AutoFlowApp::apply_type_preset(4, &mut draft);
+        draft.key = Some("enter".to_string());
+        let (title, desc, _, is_key_row, _, _) =
+            AutoFlowApp::format_row_display(&draft, false, false);
+        assert!(title.contains("Клавіша") && desc.contains("Enter") && is_key_row);
+        assert!(!desc.contains("області"));
+
+        // Крок, збережений попередньою версією, ще має ознаку області.
+        draft.target_type = "area".to_string();
+        let (title, ..) = AutoFlowApp::format_row_display(&draft, false, false);
+        assert!(title.contains("Клавіша"));
+        assert!(draft.short_menu_label(1).contains("Enter"));
+    }
+
+    #[test]
+    fn changing_type_drops_previous_behaviour() {
+        let mut draft = WorkflowAction {
+            action_type: "scroll_to_bottom".to_string(),
+            scroll_to_bottom: true,
+            ..Default::default()
+        };
+        AutoFlowApp::apply_type_preset(4, &mut draft);
+        assert!(!draft.scroll_to_bottom);
+        for index in 0..ACTION_TYPE_LABELS.len() {
+            draft.key = None;
+            AutoFlowApp::apply_type_preset(index, &mut draft);
+            assert_eq!(AutoFlowApp::infer_action_type_index(&draft), index);
         }
     }
 }

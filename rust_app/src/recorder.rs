@@ -6,11 +6,14 @@
 
 use crate::input_hooks::play_beep;
 use crate::models::{Workflow, WorkflowAction};
-use crate::ocr_and_gemini::extract_element_text_from_crop;
+use crate::ocr::extract_element_text_from_crop;
 use crate::simd_vision::VisionMatcher;
 use crate::uia_manager::UIAManager;
 use std::collections::HashMap;
 use std::time::Instant;
+
+/// Довша пауза під час запису — це роздуми людини, а не потрібне сценарію очікування.
+const MAX_RECORDED_DELAY: f64 = 15.0;
 
 pub struct ActionRecorder {
     pub actions: Vec<WorkflowAction>,
@@ -101,7 +104,7 @@ impl ActionRecorder {
             .map(|prev| now.duration_since(prev).as_secs_f64())
             .unwrap_or(0.3);
         self.last_action_instant = Some(now);
-        ((elapsed.max(min_sec)) * 100.0).round() / 100.0
+        ((elapsed.clamp(min_sec, MAX_RECORDED_DELAY)) * 100.0).round() / 100.0
     }
 
     pub fn add_checkpoint(&mut self, title: &str, message: &str) -> Option<WorkflowAction> {
@@ -306,7 +309,7 @@ impl ActionRecorder {
             }
         }
 
-        let delay = ((elapsed.max(0.05)) * 100.0).round() / 100.0;
+        let delay = ((elapsed.clamp(0.05, MAX_RECORDED_DELAY)) * 100.0).round() / 100.0;
         let act = WorkflowAction {
             action_type: "key_press".to_string(),
             delay_before: delay,

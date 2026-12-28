@@ -510,7 +510,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     let lbl_restore = HSTRING::from("🔼 Розгорнути AutoFlow");
     let lbl_start = HSTRING::from(format!("▶ Старт сценарію ({})", start_hk));
     let lbl_stop = HSTRING::from(format!("⏹ Зупинити ({})", stop_hk));
-    let lbl_hk = HSTRING::from("⌨️ Гарячі клавіші...");
+    let lbl_hk = HSTRING::from("⌨ Гарячі клавіші...");
     let lbl_exit = HSTRING::from("🚪 Вихід");
 
     let _ = AppendMenuW(menu, MF_STRING, CMD_RESTORE, &lbl_restore);

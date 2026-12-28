@@ -1,6 +1,7 @@
 //! Моделі даних для збереження та завантаження сценаріїв автоматизації
 //! (100% сумісність із JSON-форматом оригінального проєкту: `last_session_workflow.json`, `mail_workflow.json`).
 
+use crate::storage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -44,28 +45,28 @@ pub fn get_key_display_name(key_str: Option<&str>) -> String {
         return "не обрано".to_string();
     }
     match k.as_str() {
-        "ctrl+p" => "🖨️ Друк документу (Ctrl+P)".to_string(),
+        "ctrl+p" => "🖨 Друк документу (Ctrl+P)".to_string(),
         "ctrl+s" => "💾 Зберегти (Ctrl+S)".to_string(),
         "ctrl+c" => "📋 Копіювати (Ctrl+C)".to_string(),
         "ctrl+v" => "📋 Вставити (Ctrl+V)".to_string(),
-        "ctrl+a" => "☑️ Виділити все (Ctrl+A)".to_string(),
+        "ctrl+a" => "☑ Виділити все (Ctrl+A)".to_string(),
         "alt+f4" => "🚪 Закрити вікно (Alt+F4)".to_string(),
         "menu" | "apps" | "context_menu" => "📋 Контекстне меню (клавіша Menu / VK_APPS)".to_string(),
         "shift+f10" => "📋 Контекстне меню (Shift+F10)".to_string(),
-        "up" => "⬆️ Стрілка ВГОРУ (Up)".to_string(),
-        "down" => "⬇️ Стрілка ВНИЗ (Down)".to_string(),
-        "left" => "⬅️ Стрілка ВЛІВО (Left)".to_string(),
-        "right" => "➡️ Стрілка ВПРАВО (Right)".to_string(),
+        "up" => "⬆ Стрілка ВГОРУ (Up)".to_string(),
+        "down" => "⬇ Стрілка ВНИЗ (Down)".to_string(),
+        "left" => "⬅ Стрілка ВЛІВО (Left)".to_string(),
+        "right" => "➡ Стрілка ВПРАВО (Right)".to_string(),
         "enter" | "return" => "⏎ Підтвердити / Вибрати (Enter)".to_string(),
         "space" => "␣ Пробіл (Space)".to_string(),
         "tab" => "⇥ Табуляція (Tab)".to_string(),
         "esc" | "escape" => "⎋ Скасувати / Закрити меню (Esc)".to_string(),
         "backspace" => "⌫ Backspace".to_string(),
-        "delete" => "🗑️ Видалити (Delete)".to_string(),
+        "delete" => "🗑 Видалити (Delete)".to_string(),
         "home" => "🏠 На початок (Home)".to_string(),
         "end" => "🔚 До кінця (End)".to_string(),
-        "page_up" | "pageup" => "📄⬆️ Page Up".to_string(),
-        "page_down" | "pagedown" => "📄⬇️ Page Down".to_string(),
+        "page_up" | "pageup" => "📄⬆ Page Up".to_string(),
+        "page_down" | "pagedown" => "📄⬇ Page Down".to_string(),
         _ => {
             if k.contains('+') {
                 let parts: Vec<String> = k
@@ -73,11 +74,11 @@ pub fn get_key_display_name(key_str: Option<&str>) -> String {
                     .filter(|p| !p.trim().is_empty())
                     .map(|p| p.trim().to_uppercase())
                     .collect();
-                format!("⌨️ Комбінація {}", parts.join(" + "))
+                format!("⌨ Комбінація {}", parts.join(" + "))
             } else if k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()) {
-                format!("🎛️ Функціональна клавіша {}", k.to_uppercase())
+                format!("🎛 Функціональна клавіша {}", k.to_uppercase())
             } else {
-                format!("⌨️ Клавіша '{}'", k.to_uppercase())
+                format!("⌨ Клавіша '{}'", k.to_uppercase())
             }
         }
     }
@@ -87,6 +88,16 @@ pub fn get_key_display_name(key_str: Option<&str>) -> String {
 pub const ACTION_WAIT_PDF_OPEN: &str = "wait_pdf_open";
 /// Крок чекає, доки «PDF Майстерня» повідомить, що документ закрито і файл звільнено.
 pub const ACTION_WAIT_PDF_CLOSED: &str = "wait_pdf_closed";
+
+/// Коментарі, які програма ставить сама. При зміні типу кроку їх треба прибрати, а не лишати чужими.
+pub const AUTO_COMMENTS: &[&str] = &[
+    "Клік по області списку",
+    "Очікувати відкриття PDF",
+    "Очікувати закриття PDF",
+];
+
+/// Найдовша затримка перед кроком, секунд. Для довших пауз є точка перевірки.
+pub const MAX_DELAY_SEC: f64 = 60.0;
 
 fn default_delay() -> f64 {
     0.2
@@ -260,6 +271,28 @@ impl Default for WorkflowAction {
 }
 
 impl WorkflowAction {
+    /// Приводить до ладу дані, збережені попередніми версіями.
+    fn normalize_loaded(&mut self) {
+        if let Some(ref k) = self.key {
+            self.key = Some(normalize_stored_key_code(Some(k)));
+        }
+        // Невидимий U+FE0F після емодзі egui малює як порожній проміжок.
+        for text in [&mut self.comment, &mut self.title, &mut self.message] {
+            if let Some(t) = text.as_mut().filter(|t| t.contains('\u{fe0f}')) {
+                *t = t.replace('\u{fe0f}', "");
+            }
+        }
+    }
+
+    /// Коментар, який справді щось каже про цей крок. Стандартні коментарі могли лишитися
+    /// від іншого типу кроку, наприклад «Клік по області списку» у кроці з клавішею.
+    pub fn own_comment(&self) -> &str {
+        let comment = self.comment.as_deref().unwrap_or("").trim();
+        let is_foreign =
+            AUTO_COMMENTS.contains(&comment) && !self.is_area_click() && !self.is_pdf_wait();
+        if is_foreign { "" } else { comment }
+    }
+
     pub fn is_pdf_wait(&self) -> bool {
         self.action_type == ACTION_WAIT_PDF_OPEN || self.action_type == ACTION_WAIT_PDF_CLOSED
     }
@@ -313,7 +346,7 @@ impl WorkflowAction {
             "📜 Прокрутка до низу".to_string()
         } else if self.action_type == "file_selection" || self.show_file_menu {
             "📁 Вибір файлу зі списку".to_string()
-        } else if self.action_type == "area_click" || self.target_type == "area" {
+        } else if self.is_area_click() {
             format!(
                 "🔲 Область ({}, {})",
                 self.x.unwrap_or(0),
@@ -326,8 +359,10 @@ impl WorkflowAction {
             } else {
                 k
             }
+        } else if self.action_type == "delay" {
+            "⏱ Пауза".to_string()
         } else if self.click_at_cursor || self.action_type == "right_click" {
-            "🖱️ Меню ПКМ на місці".to_string()
+            "🖱 Меню ПКМ на місці".to_string()
         } else {
             let lbl = self.elem_text_or_uia();
             let cmt = self.comment.as_deref().unwrap_or("").trim();
@@ -340,6 +375,12 @@ impl WorkflowAction {
             }
         };
         format!("№{}: {}", step_num, detail)
+    }
+
+    /// Клік по області. Сам `target_type` ще не ознака: він міг лишитися від попереднього типу кроку.
+    pub fn is_area_click(&self) -> bool {
+        self.action_type == "area_click"
+            || (self.target_type == "area" && self.action_type.contains("click"))
     }
 }
 
@@ -389,16 +430,20 @@ impl Workflow {
         let content = fs::read_to_string(path.as_ref()).map_err(|e| e.to_string())?;
         let mut wf: Workflow = serde_json::from_str(&content).map_err(|e| e.to_string())?;
         for act in &mut wf.actions {
-            if let Some(ref k) = act.key {
-                act.key = Some(normalize_stored_key_code(Some(k)));
-            }
+            act.normalize_loaded();
         }
         Ok(wf)
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path.as_ref(), json).map_err(|e| e.to_string())
+        storage::write_atomic(path.as_ref(), &json).map_err(|e| e.to_string())
+    }
+
+    /// Вбудований зразок сценарію.
+    pub fn sample() -> Self {
+        serde_json::from_str(include_str!("../assets/sample_workflow.json"))
+            .expect("вбудований зразок сценарію має бути коректним")
     }
 
     pub fn add_start_sequence(&mut self, area_x: i32, area_y: i32, show_file_menu: bool) {
@@ -492,7 +537,7 @@ impl HotkeysConfig {
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(&self.hotkeys) {
-            let _ = fs::write(&self.file_path, json);
+            let _ = storage::write_atomic(Path::new(&self.file_path), &json);
         }
     }
 
@@ -529,6 +574,12 @@ pub struct WorkflowMemoryStore {
     pub pdf_pipe_name: String,
     #[serde(default)]
     pub presets: Vec<Workflow>,
+    /// Повідомлення про відновлення після пошкодження: показуємо після запуску.
+    #[serde(skip)]
+    pub notice: Option<String>,
+    /// Чому не вдався останній запис.
+    #[serde(skip)]
+    pub save_error: Option<String>,
 }
 
 fn default_transparency_pct() -> u8 {
@@ -540,67 +591,70 @@ impl WorkflowMemoryStore {
         base_dir.join("workflows_memory.json")
     }
 
+    fn read(path: &Path) -> Result<Option<Self>, String> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut store: Self = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        store.overlay_transparency_pct = store.overlay_transparency_pct.clamp(5, 85);
+        for act in store.presets.iter_mut().flat_map(|wf| &mut wf.actions) {
+            act.normalize_loaded();
+        }
+        store.active_index = store
+            .active_index
+            .min(store.presets.len().saturating_sub(1));
+        Ok((!store.presets.is_empty()).then_some(store))
+    }
+
     pub fn load_or_init(base_dir: &Path) -> Self {
         let mem_path = Self::memory_file_path(base_dir);
-        if let Ok(raw) = fs::read_to_string(&mem_path) {
-            if let Ok(mut store) = serde_json::from_str::<WorkflowMemoryStore>(&raw) {
-                store.overlay_transparency_pct = store.overlay_transparency_pct.clamp(5, 85);
-                for wf in &mut store.presets {
-                    for act in &mut wf.actions {
-                        if let Some(ref k) = act.key {
-                            act.key = Some(normalize_stored_key_code(Some(k)));
-                        }
-                    }
-                }
-                if !store.presets.is_empty() {
-                    store.active_index = store.active_index.min(store.presets.len() - 1);
-                    return store;
-                }
+        let mut notice = None;
+        match Self::read(&mem_path) {
+            Ok(Some(store)) => return store,
+            Ok(None) => {}
+            Err(_) => {
+                // Пошкоджений файл не перезаписуємо: з нього ще можна щось дістати вручну.
+                let name = format!(
+                    "workflows_memory.corrupt-{}.json",
+                    chrono::Local::now().format("%Y%m%d_%H%M%S")
+                );
+                let _ = fs::rename(&mem_path, base_dir.join(&name));
+                notice = Some(format!("⚠ Файл сценаріїв пошкоджено, його збережено як {}.", name));
             }
         }
 
-        // Якщо файл пам'яті ще не існує — автоматично імпортуємо наявні сценарії у внутрішню пам'ять програми
-        let mut presets = Vec::new();
-        let initial_files = [
-            ("last_session_workflow.json", "Робочий сценарій (Поточний)"),
-            ("mail_workflow.json", "Обробка пошти (Основний)"),
-            ("mail_template.json", "Зразок: Пошта + 2 PDF"),
-            ("1.json", "Сценарій №1"),
-        ];
-
-        for &(fname, fallback_title) in &initial_files {
-            let p = base_dir.join(fname);
-            if p.exists() {
-                if let Ok(mut wf) = Workflow::load_from_file(&p) {
-                    if wf.name.trim().is_empty()
-                        || presets.iter().any(| existing: &Workflow | existing.name == wf.name)
-                    {
-                        wf.name = fallback_title.to_string();
-                    }
-                    presets.push(wf);
-                }
-            }
+        if let Ok(Some(mut store)) = Self::read(&storage::backup_path(&mem_path)) {
+            store.notice = Some(format!(
+                "{} Сценарії відновлено з резервної копії.",
+                notice.unwrap_or_else(|| "⚠ Файлу сценаріїв немає.".to_string())
+            ));
+            store.save(base_dir);
+            return store;
         }
 
-        if presets.is_empty() {
-            presets.push(Workflow::default());
-        }
-
-        let store = Self {
+        // Перший запуск: беремо сценарій попереднього сеансу, якщо він є.
+        let session = Workflow::load_from_file(base_dir.join("last_session_workflow.json"));
+        let mut store = Self {
             active_index: 0,
-            overlay_transparency_pct: 25,
-            pdf_pipe_name: String::new(),
-            presets,
+            overlay_transparency_pct: default_transparency_pct(),
+            presets: vec![session.unwrap_or_default()],
+            notice,
+            ..Default::default()
         };
         store.save(base_dir);
         store
     }
 
-    pub fn save(&self, base_dir: &Path) {
+    pub fn save(&mut self, base_dir: &Path) {
         let mem_path = Self::memory_file_path(base_dir);
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(mem_path, json);
-        }
+        self.save_error = serde_json::to_string_pretty(self)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                storage::write_json_with_backup(&mem_path, &json).map_err(|e| e.to_string())
+            })
+            .err();
     }
 
     pub fn sync_active(&mut self, wf: &Workflow, base_dir: &Path) {
@@ -642,4 +696,65 @@ impl WorkflowMemoryStore {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("autoflow_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn store_named(name: &str) -> WorkflowMemoryStore {
+        WorkflowMemoryStore {
+            presets: vec![Workflow {
+                name: name.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn damaged_store_is_restored_from_backup_and_kept() {
+        let dir = temp_dir("restore");
+        store_named("старий").save(&dir);
+        store_named("новий").save(&dir);
+        let path = WorkflowMemoryStore::memory_file_path(&dir);
+        fs::write(&path, "{\"presets\": [{\"na").unwrap();
+
+        let store = WorkflowMemoryStore::load_or_init(&dir);
+        assert_eq!(store.presets[0].name, "старий");
+        assert!(store.notice.unwrap().contains("резервної копії"));
+        let kept = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(kept, "пошкоджений файл не можна втрачати");
+        assert!(WorkflowMemoryStore::load_or_init(&dir).notice.is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_store_without_backup_is_not_overwritten() {
+        let dir = temp_dir("no_backup");
+        fs::write(WorkflowMemoryStore::memory_file_path(&dir), "зіпсовано").unwrap();
+        assert!(WorkflowMemoryStore::load_or_init(&dir).notice.is_some());
+        let kept = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| fs::read_to_string(e.path()).ok())
+            .any(|text| text == "зіпсовано");
+        assert!(kept);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_save_is_reported() {
+        let mut store = store_named("x");
+        store.save(Path::new(r"C:\немає\такої\папки"));
+        assert!(store.save_error.is_some());
+    }
+}
